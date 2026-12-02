@@ -183,9 +183,8 @@ function decodeUtf8Project(buffer: Buffer): string {
     return xml;
 }
 
-// Additions are idempotent. If µVision saves while we prepare an edit, calculate
-// it again against the new file so that its settings and other groups survive.
-async function applyAdditions<T>(projectPath: string,
+// Recalculate edits against the latest XML when µVision saves concurrently.
+async function applyProjectEdit<T>(projectPath: string,
     edit: (xml: string) => Promise<{ xml: string; result: T }>, beforeWrite?: () => void): Promise<T> {
     for (let attempt = 0; ; attempt++) {
         try {
@@ -337,7 +336,7 @@ async function insertFileReferences(xml: string, projectPath: string, targetName
 /** Commit file references and their compiler search paths in one visible project update. */
 export function addFilesWithIncludePaths(projectPath: string, targetName: string, groupName: string,
     paths: string[], includeDirs: string[], createGroup = false, beforeWrite?: () => void) {
-    return applyAdditions(projectPath, async (xml) => {
+    return applyProjectEdit(projectPath, async (xml) => {
         const grouped = createGroup && paths.length ? await insertGroup(xml, targetName, groupName) : xml;
         const files = await insertFileReferences(grouped, projectPath, targetName, groupName, paths);
         let updated = files.result.some((file) => file.status === 'added') ? files.xml : xml;
@@ -372,7 +371,7 @@ export async function addFileToKeilProject(projectPath: string, targetName: stri
 /** Create a virtual Keil group in one target. No disk folder is created. */
 export async function createGroupInKeilProject(projectPath: string, targetName: string,
     groupName: string): Promise<ProjectEditResult> {
-    return applyAdditions<ProjectEditResult>(projectPath, async (xml) => {
+    return applyProjectEdit<ProjectEditResult>(projectPath, async (xml) => {
         const updated = await insertGroup(xml, targetName, groupName);
         return { xml: updated, result: { status: updated === xml ? 'already-present' : 'created' } };
     });
@@ -456,6 +455,93 @@ export async function removeGroupFromKeilProject(projectPath: string, targetName
     }
     await writeProjectChange(projectPath, buffer, updated);
     return { status: 'removed' };
+}
+
+export interface FileMove { oldPath: string; newPath: string; }
+
+/** The most specific move wins when a VS Code rename event includes a folder and a child. */
+export function renamedPath(file: string, moves: readonly FileMove[]): string | undefined {
+    let best: FileMove | undefined;
+    for (const move of moves) {
+        const relative = node_path.relative(move.oldPath, file);
+        if (relative === '..' || relative.startsWith('..' + node_path.sep) || node_path.isAbsolute(relative)) { continue; }
+        if (!best || move.oldPath.length > best.oldPath.length) { best = move; }
+    }
+    return best && node_path.join(best.newPath, node_path.relative(best.oldPath, file));
+}
+
+function movedReference(directory: string, stored: string, moves: readonly FileMove[]): string | undefined {
+    if (!stored || /\$[({]|%[^%]+%/.test(stored)) { return undefined; }
+    const path = stored.replace(/[\\/]/g, node_path.sep);
+    const moved = renamedPath(node_path.resolve(directory, path), moves);
+    if (!moved) { return undefined; }
+    let next = node_path.isAbsolute(path) ? moved : node_path.relative(directory, moved) || '.';
+    if (/^\.([\\/])/.test(stored) && !next.startsWith('.') && !node_path.isAbsolute(next)) { next = '.' + node_path.sep + next; }
+    return stored.includes('/') && !stored.includes('\\') ? next.replace(/\\/g, '/') : next.replace(/\//g, '\\');
+}
+
+function descendantsAt(root: XmlElement, ...names: string[]): XmlElement[] {
+    return names.reduce((parents, name) => parents.reduce<XmlElement[]>((all, parent) =>
+        all.concat(direct(parent, name)), []), [root]);
+}
+
+/** Update all referencing targets in one write, keeping each file's group and per-file options. */
+export function renameKeilFileReferences(projectPath: string, moves: readonly FileMove[], beforeWrite?: () => void) {
+    return applyProjectEdit(projectPath, async (xml) => {
+        const directory = node_path.dirname(projectPath);
+        const edits: Array<{ start: number; end: number; text: string }> = [];
+        const setText = (field: XmlElement, text: string) => {
+            edits.push({ start: field.start, end: field.end, text: elementWithText(xml, field, text) });
+        };
+        const root = projectRoot(xml);
+        for (const target of descendantsAt(root, 'Targets', 'Target')) {
+            const movedKeys = new Set<string>();
+            const stationary = new Map<XmlElement, string>();
+            for (const file of descendantsAt(target, 'Groups', 'Group', 'Files', 'File')) {
+                const data = (await xml2js.parseStringPromise(xml.slice(file.start, file.end),
+                    { explicitArray: false })).File;
+                const stored = includePathText(data.FilePath);
+                if (!stored) { continue; }
+                const next = movedReference(directory, stored, moves);
+                if (next === undefined || next === stored) {
+                    stationary.set(file, projectPathKey(directory, stored));
+                    continue;
+                }
+                movedKeys.add(projectPathKey(directory, next));
+                setText(one(file, 'FilePath'), next);
+                const name = node_path.win32.basename(next);
+                if (name !== node_path.win32.basename(stored)) { setText(one(file, 'FileName'), name); }
+                const type = getKeilFileType(next);
+                if (type && type !== getKeilFileType(stored) && includePathText(data.FileType) === getKeilFileType(stored)) {
+                    setText(one(file, 'FileType'), type);
+                }
+            }
+            // A watcher can have added a plain destination record before the rename was delivered.
+            for (const [file, key] of stationary) {
+                if (!movedKeys.has(key)) { continue; }
+                if (file.children.some((child) => !['FileName', 'FilePath', 'FileType'].includes(child.name))) {
+                    throw new Error('重命名后的文件已有独立的工程配置，请检查冲突的文件引用。');
+                }
+                edits.push({ ...elementRemovalRange(xml, file), text: '' });
+            }
+            const controls = descendantsAt(target, 'TargetOption', 'TargetArmAds', 'Cads', 'VariousControls')
+                .concat(descendantsAt(target, 'TargetOption', 'Target51', 'C51', 'VariousControls'));
+            for (const control of controls) {
+                for (const field of direct(control, 'IncludePath')) {
+                    const data = await xml2js.parseStringPromise(xml.slice(field.start, field.end), { explicitArray: false });
+                    const paths = includePathText(data.IncludePath);
+                    const next = paths.split(';').map((item) => movedReference(directory, item.trim(), moves) ?? item).join(';');
+                    if (paths !== next) { setText(field, next); }
+                }
+            }
+        }
+        let updated = xml;
+        for (const edit of edits.sort((a, b) => b.start - a.start)) {
+            updated = updated.slice(0, edit.start) + edit.text + updated.slice(edit.end);
+        }
+        if (edits.length) { await xml2js.parseStringPromise(updated); }
+        return { xml: updated, result: edits.length > 0 };
+    }, beforeWrite);
 }
 
 /** Remove one reference from a Keil group; the source file on disk is kept. */
@@ -582,7 +668,7 @@ export async function readKeilDownloadConfiguration(projectPath: string, targetN
         includePathText(options?.DllOption?.SimDllName)).trim(), mode, driver };
 }
 
-function replaceElementText(xml: string, element: XmlElement, value: string): string {
+function elementWithText(xml: string, element: XmlElement, value: string): string {
     const content = xml.slice(element.openEnd, element.closeStart);
     if (element.children.length || content.includes('<')) {
         throw new Error('无法安全编辑 Keil 的 <' + element.name + '> 节点。');
@@ -590,7 +676,11 @@ function replaceElementText(xml: string, element: XmlElement, value: string): st
     const start = element.selfClosing ?
         xml.slice(element.start, element.openEnd).replace(/\s*\/\s*>$/, '>') :
         xml.slice(element.start, element.openEnd);
-    return xml.slice(0, element.start) + start + xmlEscape(value) + '</' + element.name + '>' + xml.slice(element.end);
+    return start + xmlEscape(value) + '</' + element.name + '>';
+}
+
+function replaceElementText(xml: string, element: XmlElement, value: string): string {
+    return xml.slice(0, element.start) + elementWithText(xml, element, value) + xml.slice(element.end);
 }
 
 function optionsRoot(xml: string): XmlElement {
@@ -688,11 +778,11 @@ export async function setKeilDownloadDriver(projectPath: string, targetName: str
 
 /** Add an existing directory to one target's compiler include paths. Other targets are untouched. */
 export async function addIncludeDirectoryToKeilProject(projectPath: string, targetName: string,
-    includeDir: string): Promise<ProjectEditResult> {
-    return applyAdditions<ProjectEditResult>(projectPath, async (xml) => {
+    includeDir: string, beforeWrite?: () => void): Promise<ProjectEditResult> {
+    return applyProjectEdit<ProjectEditResult>(projectPath, async (xml) => {
         const updated = await insertIncludeDirectory(xml, projectPath, targetName, includeDir);
         return { xml: updated, result: { status: updated === xml ? 'already-present' : 'created' } };
-    });
+    }, beforeWrite);
 }
 
 async function insertIncludeDirectory(xml: string, projectPath: string, targetName: string,

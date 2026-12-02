@@ -53,7 +53,7 @@ function getFiles(group) {
 
 async function run(extensionRoot = path.resolve(__dirname, '..')) {
     const { addFileToKeilProject, addFilesToKeilProject, addFilesWithIncludePaths, getKeilFileType,
-        createGroupInKeilProject, removeGroupFromKeilProject,
+        createGroupInKeilProject, removeGroupFromKeilProject, renameKeilFileReferences,
         removeFileFromKeilProject, addIncludeDirectoryToKeilProject } =
         require(path.join(extensionRoot, 'dist', 'src', 'KeilProjectEditor'));
     const scratchParent = path.resolve(__dirname, '..');
@@ -80,6 +80,27 @@ async function run(extensionRoot = path.resolve(__dirname, '..')) {
         fs.writeFileSync(uppercaseAsmPath, '    THUMB\n');
         fs.writeFileSync(cppPath, 'int device = 0;\n');
         fs.writeFileSync(libPath, 'test library\n');
+
+        const renameFile = path.join(projectDir, 'Rename.uvprojx');
+        const options = '<FileOption><CommonProperty><IncludeInBuild>0</IncludeInBuild></CommonProperty></FileOption>';
+        const entry = '<File><FileName>old.c</FileName><FileType>1</FileType><FilePath>./Drivers/old.c</FilePath>' + options + '</File>';
+        const controls = '<TargetOption><TargetArmAds><Cads><VariousControls><IncludePath>./Drivers;../Shared</IncludePath>' +
+            '</VariousControls></Cads></TargetArmAds></TargetOption>';
+        const target = (name, files) => '<Target><TargetName>' + name + '</TargetName>' + controls +
+            '<Groups><Group><GroupName>Drivers</GroupName><Files>' + files + '</Files></Group></Groups></Target>';
+        const plain = '<File><FileName>bus.cpp</FileName><FileType>8</FileType><FilePath>IO/bus.cpp</FilePath></File>';
+        const renameXml = '\uFEFF<Project>\r\n<!-- retained -->\r\n<Targets>' +
+            target('Debug', entry + plain) + target('Release', entry) + '</Targets></Project>\r\n';
+        fs.writeFileSync(renameFile, renameXml);
+        const moves = [
+            { oldPath: path.join(projectDir, 'Drivers'), newPath: path.join(projectDir, 'IO') },
+            { oldPath: path.join(projectDir, 'Drivers', 'old.c'), newPath: path.join(projectDir, 'IO', 'bus.cpp') }
+        ];
+        assert.strictEqual(await renameKeilFileReferences(renameFile, moves), true);
+        const renamed = fs.readFileSync(renameFile, 'utf8');
+        assert.strictEqual(renamed, renameXml.replace(plain, '').replace(/old\.c/g, 'bus.cpp')
+            .replace(/\.\/Drivers/g, './IO').replace(/<FileType>1/g, '<FileType>8'));
+        assert.strictEqual(await renameKeilFileReferences(renameFile, moves), false);
 
         const initialXml = [
             '<?xml version="1.0" encoding="UTF-8"?>',

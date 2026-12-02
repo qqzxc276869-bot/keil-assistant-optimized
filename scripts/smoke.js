@@ -281,7 +281,12 @@ async function testProjectOwnershipAndRestore() {
         '<TargetOption><TargetCommonOption/><TargetArmAds><Cads/></TargetArmAds></TargetOption>' +
         '<Groups><Group><GroupName>DRIVERS</GroupName><Files>' + files + '</Files></Group></Groups></Target>';
     const projectXml = (...targets) => '<Project><Targets>' + targets.join('') + '</Targets></Project>';
-    const initial = projectXml(targetXml('Debug', source));
+    const shared = path.join(root, 'Shared');
+    fs.mkdirSync(shared);
+    fs.writeFileSync(path.join(shared, 'common.c'), '');
+    const common = '<File><FileName>common.c</FileName><FileType>1</FileType><FilePath>../../Shared/common.c</FilePath></File>';
+    const initial = projectXml(targetXml('Debug', source + common)).replace('<Cads/>',
+        '<Cads><VariousControls><IncludePath>../../B/DRIVERS</IncludePath></VariousControls></Cads>');
     fs.writeFileSync(a, initial);
     fs.writeFileSync(b, projectXml(targetXml('Debug', '')));
     state.clear();
@@ -297,17 +302,90 @@ async function testProjectOwnershipAndRestore() {
         'restoring A must keep the unselected B closed');
     assert.deepStrictEqual(state.get('KeilAssistant.SelectedProjects'), [a]);
 
-    // Same group and project names on both sides, only A loaded. Dismiss once for the whole directory.
+    // A includes B's directory. Automatic imports still respect the closed project.
     fs.writeFileSync(path.join(foreignDrivers, 'keyboard.c'), '');
     fs.writeFileSync(path.join(foreignDrivers, 'mouse.c'), '');
     quickPickSelection = () => false;
     const picks = events.filter((value) => value === 'quickPick').length;
     await fireExternalCreated(foreignDrivers, path.join(foreignDrivers, 'keyboard.c'));
+    assert.strictEqual(events.filter((value) => value === 'quickPick').length, picks);
+    assert.strictEqual(fs.readFileSync(a, 'utf8'), initial);
+    await commands.get('project.syncFolder')(vscode.Uri.file(foreignDrivers));
     assert.strictEqual(events.filter((value) => value === 'quickPick').length, picks + 1);
     assert.strictEqual(fs.readFileSync(a, 'utf8'), initial);
     quickPickSelection = (item) => item.projectPath === b;
     await commands.get('explorer.discover')();
     assert.deepStrictEqual(provider.getChildren().map((project) => project.uvprjFile.path), [a, b]);
+    await fireExternalCreated(foreignDrivers);
+    assert.ok(fs.readFileSync(b, 'utf8').includes('<FileName>keyboard.c</FileName>'));
+    assert.strictEqual(fs.readFileSync(a, 'utf8'), initial);
+
+    // Shared/common.c broadens A's header search to the workspace. B's header requires a choice.
+    const foreignHeader = path.join(root, 'B', 'Inc', 'only_on_board_b.h');
+    fs.mkdirSync(path.dirname(foreignHeader));
+    fs.writeFileSync(foreignHeader, '#define BOARD_B 1\n');
+    const projectA = provider.getChildren()[0];
+    quickPickSelection = () => false;
+    const beforeRepair = events.filter((e) => e === 'quickPick').length;
+    const build = projectA.getActiveTarget().build();
+    fs.writeFileSync(path.join(path.dirname(a), '.vscode', 'uv4.log'),
+        'main.c(1): error:  #5: cannot open source input file "only_on_board_b.h": No such file or directory\n');
+    finishTask(latestTask, 1);
+    assert.strictEqual(await build, false);
+    assert.strictEqual(events.filter((value) => value === 'quickPick').length, beforeRepair + 1);
+    assert.strictEqual(fs.readFileSync(a, 'utf8'), initial);
+
+    // The same watcher batch includes a valid A import and a B edit that fails.
+    const projectB = provider.getChildren()[1];
+    const bXml = fs.readFileSync(b, 'utf8');
+    fs.writeFileSync(b, '<?xml version="1.0" encoding="windows-1252"?>' + bXml);
+    await projectB.reload();
+    const good = path.join(drivers, 'for_a.c');
+    const bad = path.join(foreignDrivers, 'for_b.c');
+    for (const file of [good, bad]) { fs.writeFileSync(file, ''); }
+    const taskCount = events.filter((e) => e === 'task').length;
+    const batch = fireExternalCreated(good, bad);
+    await commands.get('project.build')(projectA);
+    assert.strictEqual(events.filter((e) => e === 'task').length, taskCount + 1);
+    assert.ok(fs.readFileSync(a, 'utf8').includes('<FileName>for_a.c</FileName>'));
+    finishTask();
+    await batch;
+    assert.ok(events.some((e) => e.includes('无法自动将 for_b.c')));
+    fs.unlinkSync(good);
+    fs.writeFileSync(b, bXml);
+    await projectB.reload();
+
+    // B's unresolved group picker must not stall an unambiguous A import or A's build.
+    const other = '<Group><GroupName>Other</GroupName><Files><File><FileName>base.c</FileName>' +
+        '<FileType>1</FileType><FilePath>../DRIVERS/base.c</FilePath></File></Files></Group>';
+    fs.writeFileSync(b, bXml.replace('</Groups>', other + '</Groups>'));
+    await projectB.reload();
+    const oldPicker = vscode.window.showQuickPick;
+    const alongside = path.join(drivers, 'alongside.c');
+    let showPicker, dismiss;
+    const visible = new Promise(resolve => { showPicker = resolve; });
+    const answer = new Promise(resolve => { dismiss = resolve; });
+    vscode.window.showQuickPick = () => { showPicker(); return answer; };
+    try {
+        const waiting = fireExternalCreated(bad);
+        await visible;
+        fs.writeFileSync(alongside, '');
+        const own = fireExternalCreated(alongside);
+        const count = events.filter(e => e === 'task').length;
+        const building = commands.get('project.build')(projectA);
+        for (let i = 0; i < 150 && events.filter(e => e === 'task').length === count; i++) {
+            await new Promise(resolve => setTimeout(resolve, 20));
+        }
+        assert.strictEqual(events.filter(e => e === 'task').length, count + 1);
+        assert.ok(fs.readFileSync(a, 'utf8').includes('<FileName>alongside.c</FileName>'));
+        finishTask();
+        dismiss(undefined);
+        await Promise.all([waiting, own, building]);
+    } finally {
+        dismiss(undefined);
+        vscode.window.showQuickPick = oldPicker;
+    }
+    fs.unlinkSync(alongside);
 
     fs.writeFileSync(a, projectXml(targetXml('Debug', source), targetXml('Release', '')));
     const project = provider.getChildren()[0];
@@ -327,6 +405,19 @@ async function testProjectOwnershipAndRestore() {
     }
     quickPickSelection = undefined;
     for (const loaded of provider.getChildren()) { await commands.get('project.close')(loaded); }
+    const [first, second] = await Promise.all([provider.openProject(a), provider.openProject(a)]);
+    assert.strictEqual(first, second, 'concurrent opens must return the same project');
+    await commands.get('project.close')(first);
+    const beforeDownload = events.filter((e) => e === 'task').length;
+    await commands.get('project.download')();
+    assert.strictEqual(provider.getActiveSelection(), undefined);
+    assert.strictEqual(contextKeys.get('keilAssistant.hasActiveTarget'), false);
+    assert.strictEqual(events.filter((e) => e === 'task').length, beforeDownload);
+    const legacy = path.join(root, 'A', 'USER', 'FlashTest.uvproj');
+    fs.writeFileSync(legacy, initial);
+    const arm = await provider.openProject(legacy);
+    assert.deepStrictEqual(arm.getActiveTarget().getProblemMatcher(), ['$armcc', '$gcc']);
+    await commands.get('project.close')(arm);
     return root;
 }
 

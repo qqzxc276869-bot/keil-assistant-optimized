@@ -11,7 +11,7 @@ import { ResourceManager } from './ResourceManager';
 import { Time } from '../lib/node_utility/Time';
 import { addFilesWithIncludePaths, addIncludeDirectoryToKeilProject, createGroupInKeilProject,
     getKeilFileType, readKeilDownloadConfiguration, removeFileFromKeilProject, removeGroupFromKeilProject,
-    setKeilDownloadDriver,
+    FileMove, renamedPath, renameKeilFileReferences, setKeilDownloadDriver,
     SUPPORTED_KEIL_FILE_EXTENSIONS } from './KeilProjectEditor';
 import { driverKey, generateKeilDefaultOptions, getInstalledDebugDrivers } from './KeilDownloadTools';
 import { KeilDownloadStatus } from './KeilDownloadStatus';
@@ -125,7 +125,7 @@ export function activate(context: vscode.ExtensionContext) {
     subscriber.push(vscode.commands.registerCommand('project.forgetAutoAddFolder', () => prjExplorer.forgetAutoAddFolder()));
 
     subscriber.push(vscode.workspace.onDidCreateFiles((event) => prjExplorer.trackCreatedFiles(event.files)));
-    subscriber.push(vscode.workspace.onDidRenameFiles((event) => prjExplorer.trackRenamedFiles(event.files)));
+    subscriber.push(vscode.workspace.onDidRenameFiles((event) => prjExplorer.trackRenamedFiles(event.files, initialWorkspaceLoad)));
     subscriber.push(vscode.workspace.onDidDeleteFiles((event) => prjExplorer.trackDeletedFiles(event.files)));
     let initialWorkspaceLoad: Promise<void> = Promise.resolve();
     const externalFiles = vscode.workspace.createFileSystemWatcher('**/*');
@@ -141,14 +141,14 @@ export function activate(context: vscode.ExtensionContext) {
     subscriber.push(vscode.commands.registerCommand('project.build', async (item: IView) => {
         const target = prjExplorer.getTarget(item);
         if (target && await prjExplorer.saveBuildInputs(target, '编译')) {
-            prjExplorer.getTargetByIdentity(target.prjID, target.targetName)?.build();
+            prjExplorer.getLiveTarget(target)?.build();
         }
     }));
 
     subscriber.push(vscode.commands.registerCommand('project.rebuild', async (item: IView) => {
         const target = prjExplorer.getTarget(item);
         if (target && await prjExplorer.saveBuildInputs(target, '重新编译')) {
-            prjExplorer.getTargetByIdentity(target.prjID, target.targetName)?.rebuild();
+            prjExplorer.getLiveTarget(target)?.rebuild();
         }
     }));
 
@@ -163,16 +163,14 @@ export function activate(context: vscode.ExtensionContext) {
         const target = prjExplorer.getTarget(item);
         if (!target) { return; }
         if (!await prjExplorer.saveBuildInputs(target, rebuild ? '重新编译和下载' : '编译和下载')) { return; }
-        const projectId = target.prjID;
-        const targetName = target.targetName;
-        const compilingTarget = prjExplorer.getTargetByIdentity(projectId, targetName);
+        const compilingTarget = prjExplorer.getLiveTarget(target);
         if (!compilingTarget) { return; }
         const compiled = rebuild ? await compilingTarget.rebuild() : await compilingTarget.build();
         if (!compiled) {
             vscode.window.showWarningMessage(`Keil ${rebuild ? '重新编译' : '编译'}未成功，已取消下载。请查看编译输出。`);
             return;
         }
-        const fresh = prjExplorer.getTargetByIdentity(projectId, targetName);
+        const fresh = prjExplorer.getLiveTarget(target);
         if (!fresh) {
             vscode.window.showWarningMessage('Keil 工程或目标已关闭，已取消下载。');
             return;
@@ -386,6 +384,8 @@ interface KeilProjectInfo {
     logger: Console;
 
     toAbsolutePath(rePath: string): string;
+    ownsHeader(path: string): Promise<boolean>;
+    readonly isOpen: boolean;
 }
 
 interface uVisonInfo {
@@ -422,6 +422,7 @@ class KeilProject implements IView, KeilProjectInfo {
     private reloadPromise: Promise<void> | undefined;
     private reloadRequested = false;
     private closed = false;
+    get isOpen(): boolean { return !this.closed; }
     private buildLogWatcher: fs.FSWatcher | undefined;
     private buildWatcherRestartTimer: NodeJS.Timeout | undefined;
     private buildWatcherRestartAttempts = 0;
@@ -431,7 +432,7 @@ class KeilProject implements IView, KeilProjectInfo {
     protected watcher: fs.FSWatcher | undefined;
     protected targetList: Target[];
 
-    constructor(_uvprjFile: File) {
+    constructor(_uvprjFile: File, readonly ownsHeader: (path: string) => Promise<boolean>) {
         this._event = new event.EventEmitter();
         this.uVsionFileInfo = <uVisonInfo>{};
         this.targetList = [];
@@ -727,7 +728,7 @@ abstract class Target implements IView {
     readonly targetName: string;
 
     protected _event: event.EventEmitter;
-    protected project: KeilProjectInfo;
+    readonly project: KeilProjectInfo;
     protected cppConfigName: string;
     protected targetDOM: any;
     protected uvInfo: uVisonInfo;
@@ -764,7 +765,9 @@ abstract class Target implements IView {
     }
 
     static getInstance(prjInfo: KeilProjectInfo, uvInfo: uVisonInfo, targetDOM: any): Target {
-        if (prjInfo.uvprjFile.suffix.toLowerCase() === '.uvproj') {
+        const options = targetDOM.TargetOption;
+        if (options?.Target51 !== undefined ||
+            (options?.TargetArmAds === undefined && prjInfo.uvprjFile.suffix.toLowerCase() === '.uvproj')) {
             return new C51Target(prjInfo, uvInfo, targetDOM);
         } else {
             return new ArmTarget(prjInfo, uvInfo, targetDOM);
@@ -911,6 +914,7 @@ abstract class Target implements IView {
     }
 
     private async repairMissingHeaderPaths(missing: string[]): Promise<number> {
+        if (!this.project.isOpen) { return 0; }
         const folder = vscode.workspace.getWorkspaceFolder(vscode.Uri.file(this.project.uvprjFile.path));
         const sourcePaths = this.fGroups.reduce<string[]>((paths, group) =>
             paths.concat(group.sources.map((source) => source.file.path)), []);
@@ -932,7 +936,8 @@ abstract class Target implements IView {
                 vscode.window.showWarningMessage(`没有在当前工程目录中找到 ${name}，请确认头文件已复制到工程中。`);
                 continue;
             }
-            let selected = found.candidates.length === 1 && rootIndex === 0 ? found.candidates[0] : undefined;
+            let selected = found.candidates.length === 1 && rootIndex === 0 &&
+                await this.project.ownsHeader(found.candidates[0].headerPath) ? found.candidates[0] : undefined;
             if (!selected) {
                 const choice = await vscode.window.showQuickPick(found.candidates.map((candidate) => ({
                     label: node_path.relative(roots[rootIndex], candidate.headerPath),
@@ -942,8 +947,11 @@ abstract class Target implements IView {
                 selected = choice && choice.candidate;
             }
             if (!selected) { continue; }
+            const checkOpen = () => {
+                if (!this.project.isOpen) { throw new Error('所选 Keil 工程已关闭。'); }
+            };
             const result = await addIncludeDirectoryToKeilProject(this.project.uvprjFile.path,
-                this.targetName, selected.includeDirectory);
+                this.targetName, selected.includeDirectory, checkOpen);
             if (result.status === 'created') { added++; }
             else {
                 vscode.window.showWarningMessage(`${name} 所在目录已在 ${this.targetName} 的 Keil 搜索路径中，请检查文件名和编译目标。`);
@@ -1769,8 +1777,14 @@ interface AutoAddDirectoryMapping {
 interface QueuedAutoAdd {
     path: string;
     cancelled: boolean;
-    external: boolean;
+    origin: 'save' | 'watcher' | 'sync';
+    projectId?: string;
     result?: Promise<boolean>;
+}
+
+interface ImportScan {
+    paths: Set<string>;
+    jobs: Promise<QueuedAutoAdd[] | undefined>;
 }
 
 class AutoAddSourceChanged extends Error {}
@@ -1785,11 +1799,13 @@ class ProjectExplorer implements vscode.TreeDataProvider<IView> {
     private readonly pendingCreatedFiles = new Set<string>();
     private readonly queuedAutoAdds = new Set<QueuedAutoAdd>();
     private readonly discoveredProjects = new Set<string>();
-    private readonly externalChanges = new Set<string>();
-    private externalBatch?: Promise<boolean>;
-    private autoAddQueue: Promise<void> = Promise.resolve();
+    private readonly openingProjects = new Map<string, Promise<KeilProject>>();
+    private externalBatch?: ImportScan;
+    private readonly pendingScans = new Set<ImportScan>();
+    private readonly renamingSources = new Set<string>();
+    private readonly autoAddQueues = new Map<string, Promise<void>>();
+    private autoAddPicker: Promise<void> = Promise.resolve();
     private readonly projectEditQueues = new Map<string, Promise<boolean>>();
-    private readonly pendingImports = new Map<string, Set<Promise<boolean>>>();
 
     onDidChangeTreeData: vscode.Event<IView | undefined>;
     private viewEvent: vscode.EventEmitter<IView | undefined>;
@@ -1819,9 +1835,13 @@ class ProjectExplorer implements vscode.TreeDataProvider<IView> {
         }
     }
 
-    trackRenamedFiles(files: ReadonlyArray<{ oldUri: vscode.Uri; newUri: vscode.Uri }>) {
+    async trackRenamedFiles(files: ReadonlyArray<{ oldUri: vscode.Uri; newUri: vscode.Uri }>, initialLoad: Promise<void>) {
+        const moves: FileMove[] = [];
         for (const file of files) {
             if (file.oldUri.scheme !== 'file') { continue; }
+            if (file.newUri.scheme === 'file') {
+                moves.push({ oldPath: file.oldUri.fsPath, newPath: file.newUri.fsPath });
+            }
             const oldPath = normalizedFileKey(file.oldUri.fsPath);
             const newPath = file.newUri.scheme === 'file' ? normalizedFileKey(file.newUri.fsPath) : undefined;
             for (const pending of Array.from(this.pendingCreatedFiles)) {
@@ -1836,11 +1856,41 @@ class ProjectExplorer implements vscode.TreeDataProvider<IView> {
                 const queuedPath = normalizedFileKey(queued.path);
                 if (queuedPath !== oldPath && !queuedPath.startsWith(oldPath + node_path.sep)) { continue; }
                 if (!newPath) { queued.cancelled = true; continue; }
-                const renamed = newPath + queuedPath.slice(oldPath.length);
+                const renamed = node_path.join(file.newUri.fsPath, node_path.relative(file.oldUri.fsPath, queued.path));
                 if (isAutoAddSource(renamed)) { queued.path = renamed; }
                 else { queued.cancelled = true; }
             }
         }
+        if (!moves.length) { return; }
+        await initialLoad;
+        await Promise.all(Array.from(this.prjList.values(), async (project) => {
+            const destinations: string[] = [];
+            let affected = this.projectEditQueues.has(project.prjID);
+            for (const target of project.getTargets()) {
+                for (const group of target.getFileGroups()) {
+                    for (const source of group.sources) {
+                        const moved = renamedPath(source.file.path, moves);
+                        if (moved) { destinations.push(normalizedFileKey(moved)); }
+                    }
+                }
+                affected = affected || target.getCppConfiguration().includePath.some((path) =>
+                    node_path.isAbsolute(path) && renamedPath(path, moves) !== undefined);
+            }
+            if (!destinations.length && !affected) { return; }
+            destinations.forEach((path) => this.renamingSources.add(path));
+            try {
+                await this.serializeProjectEdit(project, async () => {
+                    const check = () => {
+                        if (this.prjList.get(project.prjID) !== project) { throw new Error('所选 Keil 工程已关闭。'); }
+                    };
+                    if (await renameKeilFileReferences(project.uvprjFile.path, moves, check)) { await project.reload(); }
+                });
+            } catch (error) {
+                vscode.window.showErrorMessage('更新 ' + project.label + ' 的重命名引用失败：' + (<Error>error).message);
+            } finally {
+                destinations.forEach((path) => this.renamingSources.delete(path));
+            }
+        }));
     }
 
     trackDeletedFiles(files: readonly vscode.Uri[]) {
@@ -1865,7 +1915,7 @@ class ProjectExplorer implements vscode.TreeDataProvider<IView> {
         if (!this.pendingCreatedFiles.has(key) || document.isDirty) { return; }
         this.pendingCreatedFiles.delete(key);
         if (!this.autoAddEnabled(document.uri)) { return; }
-        await this.queueAutoAdd(sourcePath, initialLoad, false);
+        await this.queueAutoAdd(sourcePath, initialLoad, 'save')?.result;
     }
 
     async autoAddExternalFile(uri: vscode.Uri, initialLoad: Promise<void>): Promise<void> {
@@ -1881,56 +1931,75 @@ class ProjectExplorer implements vscode.TreeDataProvider<IView> {
                 return;
             }
         }
-        this.externalChanges.add(uri.fsPath);
         if (!this.externalBatch) {
             // Merge directory and descendant events from one copy. Give VS Code's own
             // create event time to mark files which must wait for their first save.
-            this.externalBatch = new Promise<void>((resolve) => setTimeout(resolve, 750)).then(async () => {
-                const paths = Array.from(this.externalChanges);
-                this.externalChanges.clear();
+            const paths = new Set<string>();
+            const jobs = new Promise<void>((resolve) => setTimeout(resolve, 750)).then(async () => {
                 this.externalBatch = undefined;
                 await initialLoad;
-                if (!this.prjList.size) { return true; }
-                const files = await this.collectImportFiles(paths);
-                if (!files) { return false; }
-                const results = await Promise.all(files.filter((path) => this.autoAddEnabled(vscode.Uri.file(path)))
-                    .map((path) => this.queueAutoAdd(path, initialLoad, true)));
-                return results.every((ok) => ok);
-            }).catch((error) => { vscode.window.showWarningMessage('读取新增文件失败：' + error.message); return false; });
+                if (!this.prjList.size) { return []; }
+                const files = await this.collectImportFiles(Array.from(paths));
+                return files?.filter((path) => this.autoAddEnabled(vscode.Uri.file(path)) && !this.isReferencedSource(path))
+                    .map((path) => this.queueAutoAdd(path, initialLoad, 'watcher')).filter((job): job is QueuedAutoAdd => !!job);
+            }).catch((error) => { vscode.window.showWarningMessage('读取新增文件失败：' + error.message); return undefined; });
+            const scan = { paths, jobs };
+            this.externalBatch = scan;
+            this.pendingScans.add(scan);
+            jobs.then(() => this.pendingScans.delete(scan));
         }
-        await this.trackImport(uri.fsPath, this.externalBatch);
+        const scan = this.externalBatch;
+        scan.paths.add(uri.fsPath);
+        const jobs = await scan.jobs;
+        if (jobs) { await Promise.all(jobs.map((job) => job.result)); }
     }
 
-    private trackImport(file: string, task: Promise<boolean>): Promise<boolean> {
-        const folder = vscode.workspace.getWorkspaceFolder(vscode.Uri.file(file));
-        const key = normalizedFileKey(folder?.uri.fsPath || node_path.dirname(file));
-        const pending = this.pendingImports.get(key) || new Set<Promise<boolean>>();
-        if (!pending.has(task)) {
-            this.pendingImports.set(key, pending);
-            pending.add(task);
-            task.then(() => {
-                pending.delete(task);
-                if (!pending.size) { this.pendingImports.delete(key); }
-            });
-        }
-        return task;
+    private isReferencedSource(path: string): boolean {
+        const key = normalizedFileKey(path);
+        if (this.renamingSources.has(key)) { return true; }
+        const mapping = this.getAutoAddMappings()[normalizedFileKey(node_path.dirname(path))];
+        return Array.from(this.prjList.values()).some((project) =>
+            (!mapping || normalizedFileKey(mapping.projectPath) === normalizedFileKey(project.uvprjFile.path)) &&
+            project.getTargets().some((target) => (!mapping || target.targetName === mapping.targetName) && target.getFileGroups().some((group) =>
+                group.sources.some((source) => normalizedFileKey(source.file.path) === key))));
+    }
+
+    private importMayAffect(project: KeilProject, path: string, directoryScan = false): boolean {
+        const directory = directoryScan ? path : node_path.dirname(path);
+        const projectKey = normalizedFileKey(project.uvprjFile.path);
+        const mappings = this.getAutoAddMappings();
+        if (directoryScan && (isPathAtOrUnder(projectKey, directory) || Object.keys(mappings).some((dir) =>
+            isPathAtOrUnder(dir, directory) && normalizedFileKey(mappings[dir].projectPath) === projectKey))) { return true; }
+        const mapped = mappings[normalizedFileKey(directory)];
+        if (mapped) { return normalizedFileKey(mapped.projectPath) === projectKey; }
+        const nearest = this.nearestProjects(directory);
+        if (nearest.length) { return nearest.includes(projectKey); }
+        const folder = vscode.workspace.getWorkspaceFolder(vscode.Uri.file(path));
+        return folder ? isPathAtOrUnder(projectKey, folder.uri.fsPath) : isPathAtOrUnder(path, project.uvprjFile.dir);
     }
 
     async saveBuildInputs(target: Target, action: string): Promise<boolean> {
         const project = this.prjList.get(target.prjID);
         if (!project) { return false; }
-        const folder = vscode.workspace.getWorkspaceFolder(vscode.Uri.file(project.uvprjFile.path));
-        const key = normalizedFileKey(folder?.uri.fsPath || project.uvprjFile.dir);
+        const relevant = (job: QueuedAutoAdd) => job.projectId ? job.projectId === project.prjID :
+            this.importMayAffect(project, job.path);
+        const waitForJobs = async (jobs: QueuedAutoAdd[]) => {
+            const results = await Promise.all(jobs.map(async (job) =>
+                await job.result || (!!job.projectId && job.projectId !== project.prjID)));
+            return results.every(Boolean);
+        };
         const collect = () => {
-            const pending = new Set(this.pendingImports.get(key));
-            if (!folder) {
-                for (const [directory, tasks] of this.pendingImports) {
-                    if (isPathAtOrUnder(directory, key)) { tasks.forEach((task) => pending.add(task)); }
+            const pending: Promise<boolean>[] = [];
+            const jobs = Array.from(this.queuedAutoAdds).filter(relevant);
+            if (jobs.length) { pending.push(waitForJobs(jobs)); }
+            for (const scan of this.pendingScans) {
+                if (Array.from(scan.paths).some((path) => this.importMayAffect(project, path, new File(path).IsDir()))) {
+                    pending.push(scan.jobs.then((found) => found ? waitForJobs(found.filter(relevant)) : false));
                 }
             }
             const edit = this.projectEditQueues.get(project.prjID);
-            if (edit) { pending.add(edit); }
-            return Array.from(pending);
+            if (edit) { pending.push(edit); }
+            return pending;
         };
         const pendingBeforeSave = collect();
         if (!await vscode.workspace.saveAll()) {
@@ -2019,23 +2088,29 @@ class ProjectExplorer implements vscode.TreeDataProvider<IView> {
         }, async (progress) => {
             let completed = 0;
             await Promise.all(files.map(async (path) => {
-                await this.queueAutoAdd(path, initialLoad, true);
+                await this.queueAutoAdd(path, initialLoad, 'sync')?.result;
                 progress.report({ message: ++completed + '/' + files.length });
             }));
         });
         vscode.window.showInformationMessage(`已检查 ${files.length} 个文件，请在 Keil 工程树查看结果。`);
     }
 
-    private queueAutoAdd(sourcePath: string, initialLoad: Promise<void>, external: boolean): Promise<boolean> {
+    private queueAutoAdd(sourcePath: string, initialLoad: Promise<void>, origin: QueuedAutoAdd['origin']): QueuedAutoAdd | undefined {
         const key = normalizedFileKey(sourcePath);
-        if (external) {
+        if (origin !== 'save') {
             const queued = Array.from(this.queuedAutoAdds).find((item) => !item.cancelled && normalizedFileKey(item.path) === key);
-            if (queued?.result) { return queued.result; }
-            if (this.pendingCreatedFiles.has(key)) { return Promise.resolve(true); }
+            if (queued) { return queued; }
+            if (this.pendingCreatedFiles.has(key)) { return undefined; }
         }
-        const queued: QueuedAutoAdd = { path: sourcePath, cancelled: false, external };
+        const queued: QueuedAutoAdd = { path: sourcePath, cancelled: false, origin };
         this.queuedAutoAdds.add(queued);
-        const task = this.autoAddQueue.then(async () => {
+        const directory = node_path.dirname(sourcePath);
+        const mapped = this.getAutoAddMappings()[normalizedFileKey(directory)];
+        const owners = this.nearestProjects(directory);
+        const queueKey = mapped ? normalizedFileKey(mapped.projectPath) :
+            owners.length === 1 ? owners[0] : normalizedFileKey(directory);
+        const previous = this.autoAddQueues.get(queueKey) || Promise.resolve();
+        const task = previous.then(async () => {
             try {
                 await initialLoad;
                 if (!queued.cancelled) { await this.addNewSavedFile(queued); }
@@ -2047,8 +2122,11 @@ class ProjectExplorer implements vscode.TreeDataProvider<IView> {
             vscode.window.showErrorMessage(`无法自动将 ${node_path.basename(queued.path)} 加入 Keil 工程：${(<Error>error).message}`);
             return false;
         });
-        this.autoAddQueue = queued.result.then(() => undefined);
-        return this.trackImport(sourcePath, queued.result);
+        const tail = queued.result.then(() => {
+            if (this.autoAddQueues.get(queueKey) === tail) { this.autoAddQueues.delete(queueKey); }
+        });
+        this.autoAddQueues.set(queueKey, tail);
+        return queued;
     }
 
     private getAutoAddMappings(): Record<string, AutoAddDirectoryMapping> {
@@ -2074,6 +2152,20 @@ class ProjectExplorer implements vscode.TreeDataProvider<IView> {
         vscode.window.showInformationMessage(`已清除 ${selected.label} 的自动添加分组记录。`);
     }
 
+    private nearestProjects(directory: string): string[] {
+        const workspace = vscode.workspace.getWorkspaceFolder(vscode.Uri.file(directory));
+        const boundary = workspace?.uri.fsPath || node_path.parse(node_path.resolve(directory)).root;
+        const projects = Array.from(this.discoveredProjects)
+            .filter((path) => isPathAtOrUnder(path, boundary) && fs.existsSync(path));
+        let parent = normalizedFileKey(directory);
+        while (isPathAtOrUnder(parent, boundary)) {
+            const nearest = projects.filter((project) => isPathAtOrUnder(project, parent));
+            if (nearest.length || parent === node_path.dirname(parent)) { return nearest; }
+            parent = node_path.dirname(parent);
+        }
+        return [];
+    }
+
     private autoAddChoices(sourcePath: string) {
         const directory = normalizedFileKey(node_path.dirname(sourcePath));
         const sourceWorkspace = vscode.workspace.getWorkspaceFolder(vscode.Uri.file(sourcePath));
@@ -2083,22 +2175,13 @@ class ProjectExplorer implements vscode.TreeDataProvider<IView> {
         const owned: AutoAddDestination[] = [];
         // A sibling project also defines an ownership boundary when the user left
         // it closed. Walk up from the new source until a project file is in that tree.
-        let nearest: string[] = [];
-        if (sourceWorkspace) {
-            const projects = Array.from(this.discoveredProjects)
-                .filter((path) => isPathAtOrUnder(path, sourceWorkspace.uri.fsPath) && fs.existsSync(path));
-            let parent = directory;
-            while (isPathAtOrUnder(parent, sourceWorkspace.uri.fsPath)) {
-                nearest = projects.filter((project) => isPathAtOrUnder(project, parent));
-                if (nearest.length || parent === node_path.dirname(parent)) { break; }
-                parent = node_path.dirname(parent);
-            }
-        }
+        const nearest = this.nearestProjects(node_path.dirname(sourcePath));
         for (const project of this.prjList.values()) {
             const projectWorkspace = vscode.workspace.getWorkspaceFolder(vscode.Uri.file(project.uvprjFile.path));
             const sameWorkspace = !!sourceWorkspace && !!projectWorkspace &&
                 normalizedFileKey(sourceWorkspace.uri.fsPath) === normalizedFileKey(projectWorkspace.uri.fsPath);
             const insideProjectDirectory = isPathAtOrUnder(sourcePath, project.uvprjFile.dir);
+            const eligible = !nearest.length || nearest.includes(normalizedFileKey(project.uvprjFile.path));
             for (const target of project.getTargets()) {
                 const groups = target.getFileGroups();
                 const sourcePaths = groups.reduce<string[]>((all, group) =>
@@ -2113,22 +2196,23 @@ class ProjectExplorer implements vscode.TreeDataProvider<IView> {
                     const sameSourceDirectory = group.sources.some((source) =>
                         normalizedFileKey(source.file.dir) === directory);
                     const choice = { project, target, group };
-                    if (sameSourceDirectory) { exact.push(choice); }
-                    if (sameSourceDirectory || inIncludeDirectory || inProjectTree ||
-                        (insideProjectDirectory && !sourceWorkspace)) { owned.push(choice); }
+                    if (eligible && sameSourceDirectory) { exact.push(choice); }
+                    const namedDirectory = group.label.toLowerCase() === node_path.basename(directory).toLowerCase();
+                    if (eligible && (sameSourceDirectory || inProjectTree || (uniqueProject && (inIncludeDirectory || namedDirectory)) ||
+                        (insideProjectDirectory && !sourceWorkspace))) { owned.push(choice); }
                     if (sameWorkspace || insideProjectDirectory || inIncludeDirectory || sameSourceDirectory) {
                         related.push(choice);
                     }
                 }
             }
         }
-        return { exact, related, owned };
+        return { exact, related, owned, nearest };
     }
 
     private async chooseAutoAddDestination(sourcePath: string,
         queued: QueuedAutoAdd): Promise<AutoAddDestination | undefined> {
         const directory = normalizedFileKey(node_path.dirname(sourcePath));
-        const { exact, related, owned } = this.autoAddChoices(sourcePath);
+        const { exact, related, owned, nearest: nearestProjects } = this.autoAddChoices(sourcePath);
         const mappings = this.getAutoAddMappings();
         const mapping = mappings[directory];
         if (!related.length && !mapping) { return undefined; }
@@ -2141,12 +2225,14 @@ class ProjectExplorer implements vscode.TreeDataProvider<IView> {
                 `原先记录的分组不可用。请打开 ${mapping.projectPath}，或运行“清除自动添加的文件夹分组记录”。`);
             return undefined;
         }
+        const local = related.filter((choice) => nearestProjects.includes(normalizedFileKey(choice.project.uvprjFile.path)));
+        if (nearestProjects.length && !local.length && queued.origin !== 'sync') { return undefined; }
         // A Keil group can contain files from several physical subfolders. If an
         // existing group's name matches a parent folder, use it before an exact
         // match from an accidentally created leaf group.
         const workspace = vscode.workspace.getWorkspaceFolder(vscode.Uri.file(sourcePath));
         const parentMatches: Array<{ choice: AutoAddDestination; distance: number }> = [];
-        for (const choice of related) {
+        for (const choice of owned) {
             let parent = node_path.dirname(directory);
             let distance = 1;
             while (parent !== node_path.dirname(parent) && (!workspace ||
@@ -2165,13 +2251,14 @@ class ProjectExplorer implements vscode.TreeDataProvider<IView> {
         const nearest = parentMatches.length ? Math.min(...parentMatches.map((match) => match.distance)) : 0;
         const parentChoices = parentMatches.filter((match) => match.distance === nearest)
             .map((match) => match.choice);
-        const choices = parentChoices.length ? parentChoices : exact.length ? exact : owned.length ? owned : related;
+        const choices = parentChoices.length ? parentChoices : exact.length ? exact : owned.length ? owned :
+            local.length ? local : related;
         if (choices.length === 1 && (parentChoices.length || exact.length === 1)) { return choices[0]; }
         if (!parentChoices.length && !exact.length && owned.length) {
             const folderName = node_path.basename(node_path.dirname(sourcePath));
             const named = owned.filter((choice) => choice.group.label.toLowerCase() === folderName.toLowerCase());
             if (named.length === 1) { return named[0]; }
-            if (!named.length && queued.external) {
+            if (!named.length && queued.origin !== 'save') {
                 const destinations = owned.filter((choice, index) => owned.findIndex((other) =>
                     other.project.prjID === choice.project.prjID &&
                     other.target.targetName === choice.target.targetName) === index);
@@ -2182,15 +2269,18 @@ class ProjectExplorer implements vscode.TreeDataProvider<IView> {
                 }
             }
         }
-        const selected = await vscode.window.showQuickPick(choices.map((choice) => ({
+        const select = async () => queued.cancelled ? undefined : vscode.window.showQuickPick(choices.map((choice) => ({
             label: choice.group.label,
             description: `${choice.project.label} / ${choice.target.targetName} — ${choice.project.uvprjFile.path}`,
             choice
         })), { placeHolder: `选择 ${node_path.dirname(sourcePath)} 中新文件所属的 Keil 分组` });
-        if (!selected && queued.external) {
+        const pick = this.autoAddPicker.then(select);
+        this.autoAddPicker = pick.then(() => undefined, () => undefined);
+        const selected = await pick;
+        if (!selected && queued.origin !== 'save') {
             // One dismissal applies to the other files already waiting from this folder.
             for (const pending of this.queuedAutoAdds) {
-                if (pending.external && normalizedFileKey(node_path.dirname(pending.path)) === directory) {
+                if (pending.origin !== 'save' && normalizedFileKey(node_path.dirname(pending.path)) === directory) {
                     pending.cancelled = true;
                 }
             }
@@ -2217,6 +2307,7 @@ class ProjectExplorer implements vscode.TreeDataProvider<IView> {
             if (queued.cancelled) { return; }
             if (normalizedFileKey(queued.path) !== normalizedFileKey(sourcePath)) { continue; }
             if (!chosen) { return; }
+            queued.projectId = chosen.project.prjID;
             const project = this.prjList.get(chosen.project.prjID);
             const target = project?.getTargetByName(chosen.target.targetName);
             const group = chosen.createGroup ? chosen.group :
@@ -2276,8 +2367,7 @@ class ProjectExplorer implements vscode.TreeDataProvider<IView> {
             return;
         }
 
-        const found = await vscode.workspace.findFiles('**/*.{uvproj,uvprojx,UVPROJ,UVPROJX}',
-            '**/{.git,node_modules,Objects,Listings,build,dist}/**');
+        const found = await this.findWorkspaceProjects();
         // Keep top-level projects discoverable even when a workspace search excludes them.
         const paths = new Map<string, string>();
         for (const folder of folders) {
@@ -2335,40 +2425,48 @@ class ProjectExplorer implements vscode.TreeDataProvider<IView> {
         }
     }
 
-    async openProject(path: string): Promise<KeilProject | undefined> {
+    async openProject(path: string): Promise<KeilProject> {
 
         const fullPath = node_path.resolve(path);
         const file = new File(fullPath);
         if (!/\.uvprojx?$/i.test(fullPath) || !file.IsFile()) {
             throw new Error(`Keil 工程文件不存在：${fullPath}`);
         }
-        const prjID = getMD5(process.platform === 'win32' ? fullPath.toLowerCase() : fullPath);
-        this.discoveredProjects.add(normalizedFileKey(fullPath));
-        if (this.prjList.has(prjID)) {
-            return this.prjList.get(prjID);
-        }
+        const key = normalizedFileKey(fullPath);
+        this.discoveredProjects.add(key);
+        const existing = this.prjList.get(getMD5(key)) || this.openingProjects.get(key);
+        if (existing) { return existing; }
+        const loading = this.loadProject(file);
+        this.openingProjects.set(key, loading);
+        try { return await loading; }
+        finally { this.openingProjects.delete(key); }
+    }
 
-        const nPrj = new KeilProject(file);
-        if (!this.prjList.has(nPrj.prjID)) {
-
-            try {
-                await nPrj.load();
-            } catch (error) {
-                nPrj.close();
-                throw error;
+    private async loadProject(file: File): Promise<KeilProject> {
+        const project = new KeilProject(file, async (header) => {
+            // Header repair also runs with automatic file import disabled. Refresh projects
+            // before accepting a workspace-wide match from a newly copied board.
+            if (vscode.workspace.getWorkspaceFolder(vscode.Uri.file(header))) {
+                (await this.findWorkspaceProjects()).forEach((uri) => this.discoveredProjects.add(normalizedFileKey(uri.fsPath)));
             }
-            nPrj.on('dataChanged', () => this.updateView());
-            this.prjList.set(nPrj.prjID, nPrj);
-
-            if (this.currentActiveProject == undefined) {
-                this.currentActiveProject = nPrj;
-                this.currentActiveProject.active();
-            }
-
-            this.updateView();
-
-            return nPrj;
+            const nearest = this.nearestProjects(node_path.dirname(header));
+            return !nearest.length || (nearest.length === 1 && nearest[0] === normalizedFileKey(file.path));
+        });
+        try { await project.load(); }
+        catch (error) { project.close(); throw error; }
+        project.on('dataChanged', () => this.updateView());
+        this.prjList.set(project.prjID, project);
+        if (!this.currentActiveProject) {
+            this.currentActiveProject = project;
+            project.active();
         }
+        this.updateView();
+        return project;
+    }
+
+    private findWorkspaceProjects() {
+        return vscode.workspace.findFiles('**/*.{uvproj,uvprojx,UVPROJ,UVPROJX}',
+            '**/{.git,node_modules,Objects,Listings,build,dist}/**');
     }
 
     async closeProject(pID: string) {
@@ -2378,14 +2476,14 @@ class ProjectExplorer implements vscode.TreeDataProvider<IView> {
             prj.deactive();
             prj.close();
             this.prjList.delete(pID);
-            const selected = this.context.workspaceState.get<string[]>(this.savedProjectsKey, []);
-            await this.context.workspaceState.update(this.savedProjectsKey,
-                selected.filter((path) => node_path.resolve(path).toLowerCase() !== prj.uvprjFile.path.toLowerCase()));
             if (wasActive) {
                 this.currentActiveProject = this.prjList.values().next().value;
                 this.currentActiveProject?.active();
             }
             this.updateView();
+            const selected = this.context.workspaceState.get<string[]>(this.savedProjectsKey, []);
+            await this.context.workspaceState.update(this.savedProjectsKey,
+                selected.filter((path) => normalizedFileKey(path) !== normalizedFileKey(prj.uvprjFile.path)));
         }
     }
 
@@ -2708,7 +2806,7 @@ class ProjectExplorer implements vscode.TreeDataProvider<IView> {
                 if ((!queued || createGroup) && !await vscode.workspace.saveAll()) { return true; }
                 checkSelection();
                 await this.addSelectedFilesNow(project, target, group, sourcePaths, initiallySkipped,
-                    !!queued?.external, createGroup, checkSelection);
+                    !!queued && queued.origin !== 'save', createGroup, checkSelection);
                 return true;
             } catch (error) {
                 if (error instanceof AutoAddSourceChanged) { return false; }
@@ -2959,8 +3057,9 @@ class ProjectExplorer implements vscode.TreeDataProvider<IView> {
         } : undefined;
     }
 
-    getTargetByIdentity(projectId: string, targetName: string): Target | undefined {
-        return this.prjList.get(projectId)?.getTargetByName(targetName);
+    getLiveTarget(previous: Target): Target | undefined {
+        const project = this.prjList.get(previous.prjID);
+        return project === previous.project ? project.getTargetByName(previous.targetName) : undefined;
     }
 
     updateView() {

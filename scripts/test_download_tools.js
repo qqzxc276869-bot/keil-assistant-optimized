@@ -46,6 +46,17 @@ async function run(extensionRoot = path.resolve(__dirname, '..')) {
         pnpBlock('HID\\VID_1111&PID_2222\\c', 'CMSIS-DAP v2', '0x00000000 (0)')
     ].join('\r\n\r\n'));
     assert.strictEqual(getProbeConnection(st, usb).text, 'USB 已连接');
+    const composite = 'USB\\VID_0483&PID_374B\\SERIAL';
+    const badDebug = pnpBlock('USB\\VID_0483&PID_374B&MI_00\\a', 'ST-Link Debug', '0x0000001C (28)') +
+        '\r\n    DEVPKEY_Device_Parent [String]:\r\n        ' + composite;
+    const compositeDevices = parseWindowsUsbDevices([
+        pnpBlock(composite, 'USB Composite Device', '0x00000000 (0)'), badDebug,
+        pnpBlock('USB\\VID_0483&PID_374B&MI_02\\a', 'ST-Link Virtual COM Port', '0x00000000 (0)')
+    ].join('\r\n\r\n'));
+    assert.strictEqual(getProbeConnection(st, compositeDevices).text, 'USB 设备异常');
+    assert.strictEqual(getProbeConnection(st, compositeDevices.map(({ parent, ...device }) => device)).text, 'USB 设备异常');
+    assert.strictEqual(getProbeConnection(st, compositeDevices.concat(usb)).text, 'USB 已连接');
+    assert.strictEqual(getProbeConnection(st, [compositeDevices[2]]).text, '未检测到 USB');
     assert.strictEqual(getProbeConnection(jlink, usb).text, 'USB 设备异常');
     assert.strictEqual(getProbeConnection(dap, usb).text, 'USB 已连接');
     assert.strictEqual(getProbeConnection(st, []).text, '未检测到 USB');

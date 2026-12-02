@@ -125,6 +125,7 @@ export interface WindowsUsbDevice {
     id: string;
     name: string;
     problem?: number;
+    parent?: string;
 }
 
 export function parseWindowsUsbDevices(output: string): WindowsUsbDevice[] | undefined {
@@ -137,8 +138,9 @@ export function parseWindowsUsbDevices(output: string): WindowsUsbDevice[] | und
             new RegExp('DEVPKEY_Device_' + property + ' \\[[^\\]\\r\\n]+\\]:[ \\t]*\\r?\\n[ \\t]*([^\\r\\n]+)', 'i')
                 .exec(block)?.[1].trim()).filter((name): name is string => !!name);
         const problem = /DEVPKEY_Device_ProblemCode \[UINT32\]:[ \t]*\r?\n[ \t]*(0x[\da-f]+)/i.exec(block);
+        const parent = /DEVPKEY_Device_Parent \[[^\]\r\n]+\]:[ \t]*\r?\n[ \t]*([^\r\n]+)/i.exec(block);
         devices.push({ id: id.trim(), name: Array.from(new Set(names)).join(' / '),
-            problem: problem ? Number(problem[1]) : undefined });
+            problem: problem ? Number(problem[1]) : undefined, parent: parent?.[1].trim() });
     }
     return devices;
 }
@@ -186,10 +188,20 @@ export function getProbeConnection(dll: string, devices: WindowsUsbDevice[] | un
     const family = probeFamily(dll);
     if (!family) { return { text: 'USB 状态未知', detail: '此驱动暂无法自动识别 USB 设备。' }; }
     if (!devices) { return { text: 'USB 状态未知', detail: '无法读取 Windows 当前的 USB 设备。' }; }
-    const matches = devices.filter((device) => {
+    let matches = devices.filter((device) => {
         const usbId = device.id.split('\\')[1] || '';
         return family.name.test(device.name) || family.usb?.test(usbId);
     });
+    if (family.label === 'ST-Link') {
+        const interfaceId = (device: WindowsUsbDevice) => device.id.split('\\')[1]?.toUpperCase() || '';
+        const debugInterfaces = matches.filter((device) => /&MI_00$/.test(interfaceId(device)));
+        matches = matches.filter((device) => {
+            const id = interfaceId(device);
+            if (/&MI_[0-9A-F]{2}$/.test(id)) { return id.endsWith('&MI_00'); }
+            return !debugInterfaces.some((child) => child.parent ?
+                child.parent.toLowerCase() === device.id.toLowerCase() : interfaceId(child) === id + '&MI_00');
+        });
+    }
     if (!matches.length) {
         return { text: '未检测到 USB', detail: 'Windows 未识别到与所选驱动匹配的 USB 下载器。' };
     }
