@@ -15,6 +15,32 @@
 
 编译和下载仍使用本机安装的 Keil；新建分组和增删工程文件引用可直接在 VS Code 完成。
 
+## 新增功能实拍
+
+### 新建 Keil 分组
+
+在 Keil 工程树中右键工程或 Target，选择「新建 Keil 分组」。
+
+![Template 工程的右键菜单中显示新建 Keil 分组](https://raw.githubusercontent.com/qqzxc276869-bot/keil-assistant-optimized/v1.7.33/res/preview/optimized/create-keil-group.png)
+
+### 批量添加文件和删除分组
+
+右键分组可一次添加多个文件，也可选择「删除 Keil 分组（保留磁盘文件）」。
+
+![CMSIS 分组的右键菜单显示添加文件和保留磁盘文件的删除选项](https://raw.githubusercontent.com/qqzxc276869-bot/keil-assistant-optimized/v1.7.33/res/preview/optimized/manage-keil-group.png)
+
+### 底部状态栏的编译下载入口
+
+底部显示当前工程和 Target，提供「编译下载」与「重新编译下载」入口，并提示下载工具的 USB 状态。
+
+![底部状态栏显示 Template 目标、两个编译下载按钮和 ST-Link USB 状态](https://raw.githubusercontent.com/qqzxc276869-bot/keil-assistant-optimized/v1.7.33/res/preview/optimized/keil-status-bar.png)
+
+### 切换 Keil 下载工具
+
+点击底部的插头图标，可为当前 Target 选择已安装的 ST-Link、J-Link、CMSIS-DAP 等驱动。
+
+![Template 目标的下载工具选择列表，当前工具标记为 ST-Link](https://raw.githubusercontent.com/qqzxc276869-bot/keil-assistant-optimized/v1.7.33/res/preview/optimized/select-keil-download-tool.png)
+
 ## 本地安装
 
 安装 Node.js 和 Python，在仓库目录运行 `npm ci`、`npm test`，然后运行 `python scripts/package_vsix.py`。脚本完成检查和编译后，只在仓库目录生成一份 `keil-assistant-<版本号>.vsix`，供本地安装；不再制作 Marketplace 专用包。已有的旧版安装包不会因新版本打包而删除。

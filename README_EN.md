@@ -15,6 +15,32 @@ The original workflow required creating groups and adding files in Keil, then sa
 
 Builds and downloads still use the locally installed Keil tools. Groups and file references can be managed in VS Code.
 
+## Screenshots of the new features
+
+### Create a Keil group
+
+Right-click the project or target in the Keil project tree and choose **Create Keil Group**.
+
+![The Template project context menu shows the command to create a Keil group](https://raw.githubusercontent.com/qqzxc276869-bot/keil-assistant-optimized/v1.7.33/res/preview/optimized/create-keil-group.png)
+
+### Add multiple files or delete a group
+
+Right-click a group to add several files at once or delete the group while keeping its files on disk.
+
+![The CMSIS group menu shows commands for adding files and deleting the group](https://raw.githubusercontent.com/qqzxc276869-bot/keil-assistant-optimized/v1.7.33/res/preview/optimized/manage-keil-group.png)
+
+### Build and download from the status bar
+
+The status bar shows the current project and target, the Build and Download and Rebuild and Download buttons, and the USB detection status.
+
+![The status bar shows the active target, build and download buttons, and ST-Link USB status](https://raw.githubusercontent.com/qqzxc276869-bot/keil-assistant-optimized/v1.7.33/res/preview/optimized/keil-status-bar.png)
+
+### Select a Keil download tool
+
+Click the plug icon to select an installed driver for the current target, such as ST-Link, J-Link, or CMSIS-DAP.
+
+![The Template target's download tool picker lists the installed drivers and marks ST-Link as current](https://raw.githubusercontent.com/qqzxc276869-bot/keil-assistant-optimized/v1.7.33/res/preview/optimized/select-keil-download-tool.png)
+
 ## Install locally
 
 Install Node.js and Python. In the repository directory, run `npm ci` and `npm test`, then run `python scripts/package_vsix.py`. The script checks and builds the extension, then creates one local installer named `keil-assistant-<version>.vsix` in the repository directory. It does not create a separate Marketplace package. Packaging a new version does not delete installers for older versions.
