@@ -476,13 +476,53 @@ function movedReference(directory: string, stored: string, moves: readonly FileM
     const moved = renamedPath(node_path.resolve(directory, path), moves);
     if (!moved) { return undefined; }
     let next = node_path.isAbsolute(path) ? moved : node_path.relative(directory, moved) || '.';
-    if (/^\.([\\/])/.test(stored) && !next.startsWith('.') && !node_path.isAbsolute(next)) { next = '.' + node_path.sep + next; }
+    if (/^\.([\\/])/.test(stored) && !next.startsWith('.') && !node_path.isAbsolute(next)) {
+        next = '.' + node_path.sep + next;
+    }
     return stored.includes('/') && !stored.includes('\\') ? next.replace(/\\/g, '/') : next.replace(/\//g, '\\');
+}
+
+function movedIncludeReference(directory: string, entry: string, moves: readonly FileMove[]): string | undefined {
+    const trimmed = entry.trim();
+    const quoted = /^"(.+)"$/.exec(trimmed);
+    const moved = movedReference(directory, quoted ? quoted[1] : trimmed, moves);
+    return moved === undefined ? undefined : entry.replace(trimmed, () => quoted ? `"${moved}"` : moved);
 }
 
 function descendantsAt(root: XmlElement, ...names: string[]): XmlElement[] {
     return names.reduce((parents, name) => parents.reduce<XmlElement[]>((all, parent) =>
         all.concat(direct(parent, name)), []), [root]);
+}
+
+const includeOptionScopes = [
+    ['TargetOption', 'TargetArmAds'], ['TargetOption', 'Target51'],
+    ['Groups', 'Group', 'GroupOption', 'GroupArmAds'], ['Groups', 'Group', 'GroupOption', 'Group51'],
+    ['Groups', 'Group', 'Files', 'File', 'FileOption', 'FileArmAds'],
+    ['Groups', 'Group', 'Files', 'File', 'FileOption', 'File51']
+];
+
+function compilerIncludeFields<T>(target: T, children: (node: T, name: string) => T[]): T[] {
+    const fields: T[] = [];
+    for (const scope of includeOptionScopes) {
+        const owners = scope.reduce((nodes, name) => nodes.reduce<T[]>((all, node) =>
+            all.concat(children(node, name)), []), [target]);
+        for (const owner of owners) {
+            for (const tool of ['Cads', 'Aads', 'C51', 'Ax51']) {
+                for (const compiler of children(owner, tool)) {
+                    for (const control of children(compiler, 'VariousControls')) {
+                        fields.push(...children(control, 'IncludePath'));
+                    }
+                }
+            }
+        }
+    }
+    return fields;
+}
+
+export function hasMovedKeilIncludePath(target: any, projectDir: string, moves: readonly FileMove[]): boolean {
+    return compilerIncludeFields(target, (node, name) => asArray<any>(node?.[name]))
+        .some((field) => includePathText(field).split(';')
+            .some((entry) => movedIncludeReference(projectDir, entry, moves) !== undefined));
 }
 
 /** Update all referencing targets in one write, keeping each file's group and per-file options. */
@@ -497,7 +537,8 @@ export function renameKeilFileReferences(projectPath: string, moves: readonly Fi
         for (const target of descendantsAt(root, 'Targets', 'Target')) {
             const movedKeys = new Set<string>();
             const stationary = new Map<XmlElement, string>();
-            for (const file of descendantsAt(target, 'Groups', 'Group', 'Files', 'File')) {
+            const files = descendantsAt(target, 'Groups', 'Group', 'Files', 'File');
+            for (const file of files) {
                 const data = (await xml2js.parseStringPromise(xml.slice(file.start, file.end),
                     { explicitArray: false })).File;
                 const stored = includePathText(data.FilePath);
@@ -524,15 +565,12 @@ export function renameKeilFileReferences(projectPath: string, moves: readonly Fi
                 }
                 edits.push({ ...elementRemovalRange(xml, file), text: '' });
             }
-            const controls = descendantsAt(target, 'TargetOption', 'TargetArmAds', 'Cads', 'VariousControls')
-                .concat(descendantsAt(target, 'TargetOption', 'Target51', 'C51', 'VariousControls'));
-            for (const control of controls) {
-                for (const field of direct(control, 'IncludePath')) {
-                    const data = await xml2js.parseStringPromise(xml.slice(field.start, field.end), { explicitArray: false });
-                    const paths = includePathText(data.IncludePath);
-                    const next = paths.split(';').map((item) => movedReference(directory, item.trim(), moves) ?? item).join(';');
-                    if (paths !== next) { setText(field, next); }
-                }
+            const includeFields = compilerIncludeFields(target, direct);
+            for (const field of includeFields) {
+                const data = await xml2js.parseStringPromise(xml.slice(field.start, field.end), { explicitArray: false });
+                const paths = includePathText(data.IncludePath);
+                const next = paths.split(';').map((item) => movedIncludeReference(directory, item, moves) ?? item).join(';');
+                if (paths !== next) { setText(field, next); }
             }
         }
         let updated = xml;

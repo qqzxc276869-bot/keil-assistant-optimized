@@ -2,7 +2,7 @@
     "name": "keil-assistant-optimized-276869",
     "displayName": "Keil Assistant (优化版) · Goal",
     "description": "在 VS Code 中管理和编译 Keil uVision 工程",
-    "version": "1.7.31",
+    "version": "1.7.32",
     "publisher": "qqzxc276869-bot",
     "author": {
         "name": "Goal",
@@ -87,7 +87,7 @@
                     "KeilAssistant.Project.FileLocationList": {
                         "type": "array",
                         "scope": "resource",
-                        "markdownDescription": "要额外加载的 uVision 工程路径，可使用绝对路径或相对于第一个工作区文件夹的路径。",
+                        "markdownDescription": "要额外加载的 uVision 工程路径。文件夹设置中的相对路径以该文件夹为基准，工作区设置中的相对路径以第一个工作区文件夹为基准。也支持绝对路径。",
                         "default": []
                     },
                     "KeilAssistant.Project.AutoAddNewFiles": {

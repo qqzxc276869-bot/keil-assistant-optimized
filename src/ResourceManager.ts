@@ -67,12 +67,22 @@ export class ResourceManager {
         return this.getAppConfig().get<string>('MDK.Uv4Path') || 'null';
     }
     
-    getProjectExcludeList(): string[] {
-        return this.getAppConfig().get<string[]>('Project.ExcludeList') || [];
+    getProjectExcludeList(project: vscode.Uri): string[] {
+        return this.getProjectPaths(vscode.workspace.getConfiguration('KeilAssistant', project).get('Project.ExcludeList'));
     }
 
     getProjectFileLocationList(): string[] {
-        return this.getAppConfig().get<string[]>('Project.FileLocationList') || [];
+        const config = vscode.workspace.getConfiguration('KeilAssistant', null);
+        return this.getProjectPaths(config.get('Project.FileLocationList'));
+    }
+
+    getFolderProjectFileLocations(folder: vscode.Uri): string[] {
+        const config = vscode.workspace.getConfiguration('KeilAssistant', folder);
+        return this.getProjectPaths(config.inspect('Project.FileLocationList')?.workspaceFolderValue);
+    }
+
+    private getProjectPaths(value: unknown): string[] {
+        return Array.isArray(value) ? value.filter((entry) => typeof entry === 'string' && entry.trim()) : [];
     }
 
     getIconByName(name: string): string | undefined {

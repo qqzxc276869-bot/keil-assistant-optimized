@@ -10,12 +10,13 @@ import { File } from '../lib/node_utility/File';
 import { ResourceManager } from './ResourceManager';
 import { Time } from '../lib/node_utility/Time';
 import { addFilesWithIncludePaths, addIncludeDirectoryToKeilProject, createGroupInKeilProject,
-    getKeilFileType, readKeilDownloadConfiguration, removeFileFromKeilProject, removeGroupFromKeilProject,
-    FileMove, renamedPath, renameKeilFileReferences, setKeilDownloadDriver,
+    getKeilFileType, hasMovedKeilIncludePath, readKeilDownloadConfiguration, removeFileFromKeilProject,
+    removeGroupFromKeilProject, FileMove, renamedPath, renameKeilFileReferences, setKeilDownloadDriver,
     SUPPORTED_KEIL_FILE_EXTENSIONS } from './KeilProjectEditor';
 import { driverKey, generateKeilDefaultOptions, getInstalledDebugDrivers } from './KeilDownloadTools';
 import { KeilDownloadStatus } from './KeilDownloadStatus';
 import { CppConfiguration, updateCppConfigurationsFile } from './CppConfigWriter';
+import { parseKeilBuildDiagnostics } from './KeilBuildDiagnostics';
 import { findHeaderCandidates, HeaderSearchResult, headerSearchRoots,
     missingHeadersFromBuildLog } from './HeaderPathResolver';
 
@@ -232,10 +233,11 @@ function isPathAtOrUnder(path: string, parent: string): boolean {
     return !node_path.isAbsolute(relative) && relative !== '..' && !relative.startsWith('..' + node_path.sep);
 }
 
-function expandProjectLocation(location: string, folders: readonly vscode.WorkspaceFolder[]): string {
+function expandProjectLocation(location: string, folders: readonly vscode.WorkspaceFolder[],
+    baseFolder = folders[0]): string {
     return location
         .replace(/\$\{workspaceFolder(?::([^}]+))?\}/g, (_match, name: string | undefined) => {
-            const folder = name ? folders.find((item) => item.name === name) : folders[0];
+            const folder = name ? folders.find((item) => item.name === name) : baseFolder;
             return folder ? folder.uri.fsPath : '';
         })
         .replace(/\$\{env:([^}]+)\}/g, (_match, name: string) => process.env[name] || '');
@@ -385,6 +387,7 @@ interface KeilProjectInfo {
 
     toAbsolutePath(rePath: string): string;
     ownsHeader(path: string): Promise<boolean>;
+    updateBuildDiagnostics(log: string): void;
     readonly isOpen: boolean;
 }
 
@@ -427,6 +430,7 @@ class KeilProject implements IView, KeilProjectInfo {
     private buildWatcherRestartTimer: NodeJS.Timeout | undefined;
     private buildWatcherRestartAttempts = 0;
     private sourceRefreshTimer: NodeJS.Timeout | undefined;
+    private buildDiagnostics?: vscode.DiagnosticCollection;
 
     protected _event: event.EventEmitter;
     protected watcher: fs.FSWatcher | undefined;
@@ -632,6 +636,31 @@ class KeilProject implements IView, KeilProjectInfo {
         }
     }
 
+    updateBuildDiagnostics(log: string) {
+        if (this.closed) { return; }
+        const problems = parseKeilBuildDiagnostics(log, this.uvprjFile.dir);
+        if (!this.buildDiagnostics && !problems.length) { return; }
+        const collection = this.buildDiagnostics ||
+            (this.buildDiagnostics = vscode.languages.createDiagnosticCollection(`keil-${this.prjID}`));
+        const files = new Map<string, [vscode.Uri, vscode.Diagnostic[]]>();
+        for (const problem of problems) {
+            const key = normalizedFileKey(problem.file);
+            let fileProblems = files.get(key);
+            if (!fileProblems) {
+                fileProblems = [vscode.Uri.file(problem.file), []];
+                files.set(key, fileProblems);
+            }
+            const range = new vscode.Range(problem.line - 1, problem.column - 1, problem.line - 1, problem.column);
+            const severity = problem.severity === 'warning' ? vscode.DiagnosticSeverity.Warning : vscode.DiagnosticSeverity.Error;
+            const diagnostic = new vscode.Diagnostic(range, problem.message, severity);
+            diagnostic.code = problem.code;
+            diagnostic.source = 'Keil';
+            fileProblems[1].push(diagnostic);
+        }
+        collection.clear();
+        collection.set(Array.from(files.values()));
+    }
+
     close() {
         if (this.closed) { return; }
         this.closed = true;
@@ -641,6 +670,7 @@ class KeilProject implements IView, KeilProjectInfo {
         if (this.sourceRefreshTimer) { clearTimeout(this.sourceRefreshTimer); }
         this.watcher?.close();
         this.buildLogWatcher?.close();
+        this.buildDiagnostics?.dispose();
         this.targetList.forEach((target) => target.close());
         this.logger.log('[info] project closed: ' + this.label);
         this.logStream.end();
@@ -783,6 +813,10 @@ abstract class Target implements IView {
         };
     }
 
+    hasMovedIncludePath(moves: readonly FileMove[]): boolean {
+        return hasMovedKeilIncludePath(this.targetDOM, this.project.uvprjFile.dir, moves);
+    }
+
     async load(): Promise<void> {
 
         // check target is valid
@@ -904,13 +938,13 @@ abstract class Target implements IView {
         return Target.runningTasks.has(normalizedFileKey(this.uv4LogFile.path));
     }
 
-    private missingHeadersAfterBuild(previous?: { mtimeMs: number; size: number }): string[] {
+    private newBuildLog(previous?: { mtimeMs: number; size: number }): string {
         const current = this.buildLogStamp();
         if (!current || (previous && current.mtimeMs === previous.mtimeMs && current.size === previous.size)) {
-            return [];
+            return '';
         }
-        try { return missingHeadersFromBuildLog(fs.readFileSync(this.uv4LogFile.path, 'utf8')); }
-        catch (error) { return []; }
+        try { return fs.readFileSync(this.uv4LogFile.path, 'utf8'); }
+        catch (error) { return ''; }
     }
 
     private async repairMissingHeaderPaths(missing: string[]): Promise<number> {
@@ -960,7 +994,8 @@ abstract class Target implements IView {
         return added;
     }
 
-    private async runTask(name: string, commands: string[], repairPasses: number = 0): Promise<boolean> {
+    private async runTask(name: string, commands: string[], repairPasses?: number): Promise<boolean> {
+        if (!this.project.isOpen) { return false; }
 
         const resManager = ResourceManager.getInstance();
         const builderPath = resManager.getBuilderExe();
@@ -993,9 +1028,11 @@ abstract class Target implements IView {
         };
         const finish = async (exitCode?: number): Promise<boolean> => {
             this.updateSourceRefs();
+            const log = repairPasses === undefined ? '' : this.newBuildLog(previousLog);
+            if (repairPasses !== undefined) { this.project.updateBuildDiagnostics(log); }
             // Uv4Caller maps Keil warnings (exit 1) to 0 and errors (exit 2+) to 1.
             if (exitCode !== 1 || !repairPasses) { release(); return exitCode === 0; }
-            const missing = this.missingHeadersAfterBuild(previousLog);
+            const missing = missingHeadersFromBuildLog(log);
             if (!missing.length) { release(); return false; }
             try {
                 const added = await this.repairMissingHeaderPaths(missing);
@@ -1048,7 +1085,6 @@ abstract class Target implements IView {
                         `${name}: ${this.project.uvprjFile.name} / ${this.targetName}`, 'Keil Assistant');
                     task.execution = new vscode.ProcessExecution(builderPath, args, { cwd: this.project.uvprjFile.dir });
                     task.isBackground = false;
-                    task.problemMatchers = this.getProblemMatcher();
                     task.presentationOptions = {
                         echo: false,
                         focus: false,
@@ -1303,7 +1339,6 @@ abstract class Target implements IView {
     protected abstract getOutputFolder(target: any): string | undefined;
     protected abstract parseRefLines(target: any, lines: string[]): string[];
 
-    protected abstract getProblemMatcher(): string[];
     protected abstract getBuildCommand(): string[];
     protected abstract getRebuildCommand(): string[];
     protected abstract getDownloadCommand(): string[];
@@ -1379,10 +1414,6 @@ class C51Target extends Target {
 
     protected getGroups(target: any): any[] {
         return (target['Groups'] && target['Groups']['Group']) || [];
-    }
-
-    protected getProblemMatcher(): string[] {
-        return ['$c51'];
     }
 
     protected getBuildCommand(): string[] {
@@ -1727,10 +1758,6 @@ class ArmTarget extends Target {
         return (target['Groups'] && target['Groups']['Group']) || [];
     }
 
-    protected getProblemMatcher(): string[] {
-        return ['$armcc', '$gcc'];
-    }
-
     protected getBuildCommand(): string[] {
         return [
             '--uv4Path', ResourceManager.getInstance().getArmUV4Path(),
@@ -1787,6 +1814,8 @@ interface ImportScan {
     jobs: Promise<QueuedAutoAdd[] | undefined>;
 }
 
+const externalImportDelay = 750;
+
 class AutoAddSourceChanged extends Error {}
 
 class ProjectExplorer implements vscode.TreeDataProvider<IView> {
@@ -1803,6 +1832,7 @@ class ProjectExplorer implements vscode.TreeDataProvider<IView> {
     private externalBatch?: ImportScan;
     private readonly pendingScans = new Set<ImportScan>();
     private readonly renamingSources = new Set<string>();
+    private readonly watcherRenameDestinations = new Map<string, NodeJS.Timeout>();
     private readonly autoAddQueues = new Map<string, Promise<void>>();
     private autoAddPicker: Promise<void> = Promise.resolve();
     private readonly projectEditQueues = new Map<string, Promise<boolean>>();
@@ -1841,6 +1871,13 @@ class ProjectExplorer implements vscode.TreeDataProvider<IView> {
             if (file.oldUri.scheme !== 'file') { continue; }
             if (file.newUri.scheme === 'file') {
                 moves.push({ oldPath: file.oldUri.fsPath, newPath: file.newUri.fsPath });
+                // Windows can report the destination of a VS Code rename as a create.
+                // Suppress that watcher event without suppressing new files copied into the directory.
+                const destination = normalizedFileKey(file.newUri.fsPath);
+                const previous = this.watcherRenameDestinations.get(destination);
+                if (previous) { clearTimeout(previous); }
+                this.watcherRenameDestinations.set(destination,
+                    setTimeout(() => this.watcherRenameDestinations.delete(destination), externalImportDelay * 3).unref());
             }
             const oldPath = normalizedFileKey(file.oldUri.fsPath);
             const newPath = file.newUri.scheme === 'file' ? normalizedFileKey(file.newUri.fsPath) : undefined;
@@ -1863,6 +1900,17 @@ class ProjectExplorer implements vscode.TreeDataProvider<IView> {
         }
         if (!moves.length) { return; }
         await initialLoad;
+        for (const path of Array.from(this.discoveredProjects)) {
+            const moved = renamedPath(path, moves);
+            if (!moved) { continue; }
+            this.discoveredProjects.delete(path);
+            if (/\.uvprojx?$/i.test(moved)) { this.discoveredProjects.add(normalizedFileKey(moved)); }
+        }
+        for (const move of moves) {
+            if (/\.uvprojx?$/i.test(move.newPath) && new File(move.newPath).IsFile()) {
+                this.discoveredProjects.add(normalizedFileKey(move.newPath));
+            }
+        }
         await Promise.all(Array.from(this.prjList.values(), async (project) => {
             const destinations: string[] = [];
             let affected = this.projectEditQueues.has(project.prjID);
@@ -1873,8 +1921,7 @@ class ProjectExplorer implements vscode.TreeDataProvider<IView> {
                         if (moved) { destinations.push(normalizedFileKey(moved)); }
                     }
                 }
-                affected = affected || target.getCppConfiguration().includePath.some((path) =>
-                    node_path.isAbsolute(path) && renamedPath(path, moves) !== undefined);
+                affected = affected || target.hasMovedIncludePath(moves);
             }
             if (!destinations.length && !affected) { return; }
             destinations.forEach((path) => this.renamingSources.add(path));
@@ -1920,6 +1967,7 @@ class ProjectExplorer implements vscode.TreeDataProvider<IView> {
 
     async autoAddExternalFile(uri: vscode.Uri, initialLoad: Promise<void>): Promise<void> {
         if (uri.scheme !== 'file' || !this.autoAddEnabled(uri)) { return; }
+        if (this.watcherRenameDestinations.has(normalizedFileKey(uri.fsPath))) { return; }
         const workspace = vscode.workspace.getWorkspaceFolder(uri);
         if (!workspace) { return; }
         if (ignoredImportPath(uri.fsPath, workspace)) { return; }
@@ -1935,11 +1983,13 @@ class ProjectExplorer implements vscode.TreeDataProvider<IView> {
             // Merge directory and descendant events from one copy. Give VS Code's own
             // create event time to mark files which must wait for their first save.
             const paths = new Set<string>();
-            const jobs = new Promise<void>((resolve) => setTimeout(resolve, 750)).then(async () => {
+            const jobs = new Promise<void>((resolve) => setTimeout(resolve, externalImportDelay)).then(async () => {
                 this.externalBatch = undefined;
+                const newPaths = Array.from(paths).filter((path) =>
+                    !this.watcherRenameDestinations.has(normalizedFileKey(path)));
                 await initialLoad;
-                if (!this.prjList.size) { return []; }
-                const files = await this.collectImportFiles(Array.from(paths));
+                if (!this.prjList.size || !newPaths.length) { return []; }
+                const files = await this.collectImportFiles(newPaths);
                 return files?.filter((path) => this.autoAddEnabled(vscode.Uri.file(path)) && !this.isReferencedSource(path))
                     .map((path) => this.queueAutoAdd(path, initialLoad, 'watcher')).filter((job): job is QueuedAutoAdd => !!job);
             }).catch((error) => { vscode.window.showWarningMessage('读取新增文件失败：' + error.message); return undefined; });
@@ -2167,12 +2217,14 @@ class ProjectExplorer implements vscode.TreeDataProvider<IView> {
     }
 
     private autoAddChoices(sourcePath: string) {
-        const directory = normalizedFileKey(node_path.dirname(sourcePath));
+        const folderPath = node_path.dirname(sourcePath);
+        const directory = normalizedFileKey(folderPath);
         const sourceWorkspace = vscode.workspace.getWorkspaceFolder(vscode.Uri.file(sourcePath));
         const isBuildInput = getKeilFileType(sourcePath) !== '5';
         const exact: AutoAddDestination[] = [];
         const related: AutoAddDestination[] = [];
         const owned: AutoAddDestination[] = [];
+        const empty: AutoAddDestination[] = [];
         // A sibling project also defines an ownership boundary when the user left
         // it closed. Walk up from the new source until a project file is in that tree.
         const nearest = this.nearestProjects(node_path.dirname(sourcePath));
@@ -2191,6 +2243,11 @@ class ProjectExplorer implements vscode.TreeDataProvider<IView> {
                 const inProjectTree = uniqueProject && isPathAtOrUnder(sourcePath, sourceRoot);
                 const inIncludeDirectory = target.getCppConfiguration().includePath.some((includePath) =>
                     includePath !== '${default}' && normalizedFileKey(includePath) === directory);
+                if (!groups.length && (uniqueProject || (eligible && insideProjectDirectory && !sourceWorkspace))) {
+                    const groupName = node_path.basename(folderPath) || 'Source Group 1';
+                    const group = new FileGroup(project.prjID, groupName, false, target.targetName);
+                    empty.push({ project, target, group, createGroup: true });
+                }
                 for (const group of groups) {
                     if (isBuildInput && group.excludedFromBuild) { continue; }
                     const sameSourceDirectory = group.sources.some((source) =>
@@ -2206,16 +2263,16 @@ class ProjectExplorer implements vscode.TreeDataProvider<IView> {
                 }
             }
         }
-        return { exact, related, owned, nearest };
+        return { exact, related, owned, empty, nearest };
     }
 
     private async chooseAutoAddDestination(sourcePath: string,
         queued: QueuedAutoAdd): Promise<AutoAddDestination | undefined> {
         const directory = normalizedFileKey(node_path.dirname(sourcePath));
-        const { exact, related, owned, nearest: nearestProjects } = this.autoAddChoices(sourcePath);
+        const { exact, related, owned, empty, nearest: nearestProjects } = this.autoAddChoices(sourcePath);
         const mappings = this.getAutoAddMappings();
         const mapping = mappings[directory];
-        if (!related.length && !mapping) { return undefined; }
+        if (!related.length && !empty.length && !mapping) { return undefined; }
         if (mapping) {
             const remembered = related.find((choice) =>
                 normalizedFileKey(choice.project.uvprjFile.path) === normalizedFileKey(mapping.projectPath) &&
@@ -2226,7 +2283,7 @@ class ProjectExplorer implements vscode.TreeDataProvider<IView> {
             return undefined;
         }
         const local = related.filter((choice) => nearestProjects.includes(normalizedFileKey(choice.project.uvprjFile.path)));
-        if (nearestProjects.length && !local.length && queued.origin !== 'sync') { return undefined; }
+        if (nearestProjects.length && !local.length && !empty.length && queued.origin !== 'sync') { return undefined; }
         // A Keil group can contain files from several physical subfolders. If an
         // existing group's name matches a parent folder, use it before an exact
         // match from an accidentally created leaf group.
@@ -2252,8 +2309,9 @@ class ProjectExplorer implements vscode.TreeDataProvider<IView> {
         const parentChoices = parentMatches.filter((match) => match.distance === nearest)
             .map((match) => match.choice);
         const choices = parentChoices.length ? parentChoices : exact.length ? exact : owned.length ? owned :
-            local.length ? local : related;
+            local.length ? local : empty.length ? empty : related;
         if (choices.length === 1 && (parentChoices.length || exact.length === 1)) { return choices[0]; }
+        if (choices.length === 1 && choices[0].createGroup) { return choices[0]; }
         if (!parentChoices.length && !exact.length && owned.length) {
             const folderName = node_path.basename(node_path.dirname(sourcePath));
             const named = owned.filter((choice) => choice.group.label.toLowerCase() === folderName.toLowerCase());
@@ -2342,19 +2400,24 @@ class ProjectExplorer implements vscode.TreeDataProvider<IView> {
 
     async loadWorkspace(forcePrompt: boolean = false) {
         const folders = vscode.workspace.workspaceFolders || [];
-        const excludeList = ResourceManager.getInstance().getProjectExcludeList().map((entry) => entry.replace(/\\/g, '/').toLowerCase());
+        const settings = ResourceManager.getInstance();
         const normalize = (path: string) => node_path.resolve(path);
         const key = (path: string) => process.platform === 'win32' ? normalize(path).toLowerCase() : normalize(path);
         const isExcluded = (path: string) => {
-            const folder = vscode.workspace.getWorkspaceFolder(vscode.Uri.file(path));
+            const uri = vscode.Uri.file(path);
+            const folder = vscode.workspace.getWorkspaceFolder(uri);
             const relative = folder ? node_path.relative(folder.uri.fsPath, path).replace(/\\/g, '/').toLowerCase() : '';
+            const excludeList = settings.getProjectExcludeList(uri).map((entry) => entry.replace(/\\/g, '/').toLowerCase());
             return excludeList.includes(node_path.basename(path).toLowerCase()) || excludeList.includes(relative);
         };
         const saved = this.context.workspaceState.get<string[]>(this.savedProjectsKey, []);
-        const configured = ResourceManager.getInstance().getProjectFileLocationList();
-        for (const location of configured.concat(saved)) {
-            const expanded = expandProjectLocation(location, folders);
-            const projectPath = node_path.resolve(folders[0]?.uri.fsPath || process.cwd(), expanded);
+        const resolveLocation = (location: string, folder = folders[0]) =>
+            node_path.resolve(folder?.uri.fsPath || process.cwd(), expandProjectLocation(location, folders, folder));
+        const locations = settings.getProjectFileLocationList().concat(saved).map((location) => resolveLocation(location));
+        for (const folder of folders) {
+            locations.push(...settings.getFolderProjectFileLocations(folder.uri).map((location) => resolveLocation(location, folder)));
+        }
+        for (const projectPath of new Set(locations)) {
             if (!/\.uvprojx?$/i.test(projectPath) || !new File(projectPath).IsFile()) { continue; }
             try {
                 await this.openProject(projectPath);
@@ -2514,12 +2577,7 @@ class ProjectExplorer implements vscode.TreeDataProvider<IView> {
 
     async activeProject(view?: IView) {
         const project = await this.chooseProject(view);
-        if (project) {
-            this.currentActiveProject?.deactive();
-            this.currentActiveProject = project;
-            this.currentActiveProject?.active();
-            this.updateView();
-        }
+        if (project) { this.setCurrentProject(project); }
     }
 
     async switchTargetByProject(view?: IView) {
@@ -2535,13 +2593,17 @@ class ProjectExplorer implements vscode.TreeDataProvider<IView> {
                 placeHolder: '选择 Keil 编译目标'
             });
             if (targetName) {
-                prj.setActiveTarget(targetName);
-                this.setCurrentProject(prj);
+                this.setCurrentProject(prj, targetName);
             }
         }
     }
 
-    private setCurrentProject(project: KeilProject) {
+    private setCurrentProject(project: KeilProject, targetName?: string) {
+        if (this.prjList.get(project.prjID) !== project) { return; }
+        if (targetName !== undefined) {
+            if (!project.getTargetByName(targetName)) { return; }
+            project.setActiveTarget(targetName);
+        }
         if (this.currentActiveProject !== project) {
             this.currentActiveProject?.deactive();
             this.currentActiveProject = project;
@@ -2566,8 +2628,7 @@ class ProjectExplorer implements vscode.TreeDataProvider<IView> {
         }
         const selected = await vscode.window.showQuickPick(choices, { placeHolder: '选择当前 Keil 工程和编译目标' });
         if (!selected) { return; }
-        selected.project.setActiveTarget(selected.target.targetName);
-        this.setCurrentProject(selected.project);
+        this.setCurrentProject(selected.project, selected.target.targetName);
     }
 
     async selectDownloadTool(view?: IView) {

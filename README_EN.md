@@ -84,7 +84,7 @@ The extension generates `.vscode/c_cpp_properties.json` in the workspace contain
 
 - `KeilAssistant.Project.AutoAddNewFiles`: Enabled by default. When a supported file is created in VS Code and saved for the first time, add it to the Keil project using its directory. Turn this off to use only the manual add commands.
 - `KeilAssistant.Project.ExcludeList`: Excludes projects from discovery by filename or workspace-relative path. The default is an empty list, `[]`.
-- `KeilAssistant.Project.FileLocationList`: Optional project file paths for projects outside the workspace or paths that are inconvenient to scan.
+- `KeilAssistant.Project.FileLocationList`: Optional project paths for projects outside the workspace or in locations that discovery skips. Relative paths in folder settings start at that folder. Relative paths in workspace settings start at the first workspace folder.
 
 ## Feedback and contact
 

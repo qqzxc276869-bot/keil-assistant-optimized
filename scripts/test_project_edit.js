@@ -82,12 +82,17 @@ async function run(extensionRoot = path.resolve(__dirname, '..')) {
         fs.writeFileSync(libPath, 'test library\n');
 
         const renameFile = path.join(projectDir, 'Rename.uvprojx');
-        const options = '<FileOption><CommonProperty><IncludeInBuild>0</IncludeInBuild></CommonProperty></FileOption>';
+        const options = '<FileOption><CommonProperty><IncludeInBuild>0</IncludeInBuild></CommonProperty>' +
+            '<FileArmAds><Cads><VariousControls><IncludePath>&quot;./Drivers/Private&quot;; ../Shared</IncludePath>' +
+            '</VariousControls></Cads></FileArmAds></FileOption>';
         const entry = '<File><FileName>old.c</FileName><FileType>1</FileType><FilePath>./Drivers/old.c</FilePath>' + options + '</File>';
         const controls = '<TargetOption><TargetArmAds><Cads><VariousControls><IncludePath>./Drivers;../Shared</IncludePath>' +
-            '</VariousControls></Cads></TargetArmAds></TargetOption>';
+            '</VariousControls></Cads><Aads><VariousControls><IncludePath>./Drivers/Asm</IncludePath>' +
+            '</VariousControls></Aads></TargetArmAds></TargetOption>';
+        const groupOption = '<GroupOption><GroupArmAds><Aads><VariousControls><IncludePath>./Drivers/Public</IncludePath>' +
+            '</VariousControls></Aads></GroupArmAds></GroupOption>';
         const target = (name, files) => '<Target><TargetName>' + name + '</TargetName>' + controls +
-            '<Groups><Group><GroupName>Drivers</GroupName><Files>' + files + '</Files></Group></Groups></Target>';
+            '<Groups><Group><GroupName>Drivers</GroupName>' + groupOption + '<Files>' + files + '</Files></Group></Groups></Target>';
         const plain = '<File><FileName>bus.cpp</FileName><FileType>8</FileType><FilePath>IO/bus.cpp</FilePath></File>';
         const renameXml = '\uFEFF<Project>\r\n<!-- retained -->\r\n<Targets>' +
             target('Debug', entry + plain) + target('Release', entry) + '</Targets></Project>\r\n';

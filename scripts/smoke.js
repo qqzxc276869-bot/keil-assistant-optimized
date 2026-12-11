@@ -50,6 +50,7 @@ const saveDocumentListeners = new Set();
 const renameFileListeners = new Set();
 const deleteFileListeners = new Set();
 const outputLines = [];
+const diagnosticCollections = new Map();
 childProcess.spawn = (executable, args, options) => {
     const handle = new EventEmitter();
     handle.stdout = new EventEmitter();
@@ -67,6 +68,20 @@ const finishTask = (task = latestTask, exitCode = 0) => {
 const folder = { name: 'outer', uri: { fsPath: testRoot } };
 const vscode = {
     Uri: { file: (filePath) => ({ scheme: 'file', fsPath: filePath }) },
+    Range: class {
+        constructor(line, character) { this.start = { line, character }; }
+    },
+    Diagnostic: class {
+        constructor(range, message, severity) { Object.assign(this, { range, message, severity }); }
+    },
+    DiagnosticSeverity: { Error: 0, Warning: 1 },
+    languages: {
+        createDiagnosticCollection: (name) => ({
+            clear: () => diagnosticCollections.delete(name),
+            set: (entries) => diagnosticCollections.set(name, entries),
+            dispose: () => diagnosticCollections.delete(name)
+        })
+    },
     EventEmitter: class {
         constructor() {
             this.listeners = new Set();
@@ -88,7 +103,7 @@ const vscode = {
         workspaceFolders: [folder],
         getWorkspaceFolder: (uri) => uri.fsPath.startsWith(testRoot + path.sep) ? folder : undefined,
         findFiles: async () => [{ fsPath: projectPath }],
-        getConfiguration: () => ({ get: (name) => {
+        getConfiguration: () => ({ inspect: () => undefined, get: (name) => {
             if (name === 'MDK.Uv4Path') { return mdkExePath; }
             if (name === 'Project.ExcludeList' || name === 'Project.FileLocationList') { return []; }
             if (name === 'Project.AutoAddNewFiles') { return autoAddEnabled; }
@@ -416,9 +431,108 @@ async function testProjectOwnershipAndRestore() {
     const legacy = path.join(root, 'A', 'USER', 'FlashTest.uvproj');
     fs.writeFileSync(legacy, initial);
     const arm = await provider.openProject(legacy);
-    assert.deepStrictEqual(arm.getActiveTarget().getProblemMatcher(), ['$armcc', '$gcc']);
-    await commands.get('project.close')(arm);
+    assert.strictEqual(arm.getActiveTarget().getBuildCommand()[1], mdkExePath,
+        'a legacy .uvproj with ARM options still uses the MDK toolchain');
+    const originalPicker = vscode.window.showQuickPick;
+    let choose;
+    vscode.window.showQuickPick = (items) => new Promise((resolve) => { choose = () => resolve(items[0]); });
+    try {
+        const pendingSelection = commands.get('project.selectActiveTarget')();
+        await commands.get('project.close')(arm);
+        choose();
+        await pendingSelection;
+        assert.strictEqual(provider.getActiveSelection(), undefined,
+            'a delayed picker selection must not reactivate a closed project');
+        assert.strictEqual(contextKeys.get('keilAssistant.hasActiveTarget'), false);
+        const previousTasks = events.filter((entry) => entry === 'task').length;
+        await commands.get('project.download')();
+        assert.strictEqual(events.filter((entry) => entry === 'task').length, previousTasks,
+            'the direct download command must not start a task for that closed project');
+    } finally { vscode.window.showQuickPick = originalPicker; }
     return root;
+}
+
+async function testEmptyTargetAndFolderRename(workspaceRoot) {
+    const root = path.join(workspaceRoot, 'Empty');
+    const hardware = path.join(root, 'Drivers');
+    const asm = path.join(root, 'Asm Includes');
+    fs.mkdirSync(hardware, { recursive: true });
+    fs.mkdirSync(asm);
+    const fixture = path.join(root, 'Board.uvprojx');
+    fs.writeFileSync(fixture, '<Project><Targets><Target><TargetName>Debug</TargetName><TargetOption>' +
+        '<TargetArmAds><Cads/><Aads><VariousControls><IncludePath>Asm Includes</IncludePath>' +
+        '</VariousControls></Aads></TargetArmAds></TargetOption></Target></Targets></Project>');
+    const project = await provider.openProject(fixture);
+    try {
+        const c = path.join(hardware, 'first.c');
+        fs.writeFileSync(c, 'int first(void){return 1;}\n');
+        await fireCreated(c);
+        await fireSaved(c);
+        const read = () => fs.readFileSync(fixture, 'utf8');
+        assert.ok(read().includes('<GroupName>Drivers</GroupName>'), 'the first saved C file creates its group');
+        assert.ok(read().includes('<FileName>first.c</FileName>'));
+
+        const movedAsm = path.join(root, 'New Asm Includes');
+        fs.renameSync(asm, movedAsm);
+        await fireRenamed(asm, movedAsm);
+        assert.ok(read().includes('<IncludePath>New Asm Includes</IncludePath>'),
+            'renaming an assembler include directory needs no matching source file move');
+
+        fs.writeFileSync(path.join(hardware, 'untracked.c'), '');
+        const movedDrivers = path.join(root, 'Moved Drivers');
+        fs.renameSync(hardware, movedDrivers);
+        const watcher = fireExternalCreated(movedDrivers);
+        await fireRenamed(hardware, movedDrivers);
+        const copied = path.join(movedDrivers, 'really_new.c');
+        fs.writeFileSync(copied, '');
+        await Promise.all([watcher, fireExternalCreated(copied)]);
+        assert.ok(read().includes('<FileName>first.c</FileName>'));
+        assert.ok(read().includes('<FileName>really_new.c</FileName>'),
+            'a new file copied into the moved folder should still be imported');
+        assert.ok(!read().includes('<FileName>untracked.c</FileName>'),
+            'an existing excluded file must not join the build because a folder was renamed');
+    } finally { await commands.get('project.close')(project); }
+}
+
+async function testMultiRootProjectSettings(workspaceRoot) {
+    const root = path.join(workspaceRoot, 'MultiRoot');
+    const a = path.join(root, 'A');
+    const b = path.join(root, 'B');
+    const excluded = path.join(a, 'Ignored.uvprojx');
+    const workspaceProject = path.join(a, 'Manual.uvprojx');
+    const folderProject = path.join(b, 'vendor', 'node_modules', 'Folder.uvprojx');
+    for (const project of [excluded, workspaceProject, folderProject]) {
+        fs.mkdirSync(path.dirname(project), { recursive: true });
+        fs.copyFileSync(projectPath, project);
+    }
+    const folds = [a, b].map((directory) => ({ name: path.basename(directory), uri: vscode.Uri.file(directory) }));
+    const previous = { ...vscode.workspace };
+    vscode.workspace.workspaceFolders = folds;
+    vscode.workspace.getWorkspaceFolder = (uri) => folds.find((folder) =>
+        uri.fsPath === folder.uri.fsPath || uri.fsPath.startsWith(folder.uri.fsPath + path.sep));
+    vscode.workspace.findFiles = async () => [vscode.Uri.file(excluded)];
+    vscode.workspace.getConfiguration = (name, uri) => {
+        const config = previous.getConfiguration(name, uri);
+        return {
+            get: (key) => {
+                if (key === 'Project.ExcludeList' && uri?.fsPath === excluded) { return ['Ignored.uvprojx']; }
+                if (key === 'Project.FileLocationList' && uri === null) { return ['Manual.uvprojx']; }
+                return config.get(key);
+            },
+            inspect: (key) => key === 'Project.FileLocationList' && uri?.fsPath === b ?
+                { workspaceFolderValue: ['${workspaceFolder}/vendor/node_modules/Folder.uvprojx'] } : undefined
+        };
+    };
+    state.clear();
+    try {
+        await provider.loadWorkspace(true);
+        assert.deepStrictEqual(provider.getChildren().map((project) => project.uvprjFile.path),
+            [workspaceProject, folderProject], 'folder settings must exclude and resolve projects in the correct VS Code root');
+    } finally {
+        for (const project of provider.getChildren()) { await commands.get('project.close')(project); }
+        Object.assign(vscode.workspace, previous);
+        state.clear();
+    }
 }
 
 async function testArmCompilerCpu(root) {
@@ -656,8 +770,22 @@ async function main() {
     }
     assert.strictEqual(taskCount(), beforeFailedWorkflow + 1);
     const failedBuildProgress = progressRuns[progressRuns.length - 1];
+    fs.writeFileSync(buildLogPath, [
+        '..\\src (test)\\stm32.c(23): error:  #35: Invalid test directive',
+        '..\\Asm\\init.s(7): warning: A1313W: Missing END directive',
+        '../Core/board.c:14:5: fatal error: clang test message',
+        '*** ERROR C202 IN LINE 8 OF ..\\Core\\legacy.c: c51 test message'
+    ].join('\n'));
     finishTask(latestTask, 1);
     await failedWorkflow;
+    const problems = Array.from(diagnosticCollections.values()).flatMap((entries) => entries.map(([uri, items]) =>
+        [uri.fsPath, items[0].range.start.line, items[0].range.start.character, items[0].code, items[0].severity]));
+    assert.deepStrictEqual(problems, [
+        [path.join(projectDir, '..', 'src (test)', 'stm32.c'), 22, 0, '#35', 0],
+        [path.join(projectDir, '..', 'Asm', 'init.s'), 6, 0, 'A1313W', 1],
+        [path.join(projectDir, '..', 'Core', 'board.c'), 13, 4, undefined, 0],
+        [path.join(projectDir, '..', 'Core', 'legacy.c'), 7, 0, 'C202', 0]
+    ], 'Keil warnings and errors must point to actual project-relative files and locations');
     assert.strictEqual(taskCount(), beforeFailedWorkflow + 1, 'a failed build must not start flashing');
     assert.ok(!failedBuildProgress.reports.some((report) => report.message.includes('编译进度 100%')),
         'a failed build must keep its last percentage');
@@ -672,6 +800,8 @@ async function main() {
     const successfulBuildProgress = progressRuns[progressRuns.length - 1];
     // Uv4Caller translates Keil's warning-only exit code 1 to success (0).
     finishTask(latestTask, 0);
+    assert.ok(Array.from(diagnosticCollections.values()).every((entries) => !entries.length),
+        'finishing another build must clear outdated diagnostics rather than reuse its predecessor log');
     for (let attempt = 0; attempt < 20 && taskCount() === beforeSuccessfulWorkflow + 1; attempt++) {
         await new Promise((resolve) => setTimeout(resolve, 10));
     }
@@ -1466,6 +1596,8 @@ async function main() {
     assert.strictEqual(referenceCount('auto_without_open_project.c'), 0,
         'automatic addition must not reopen or edit a closed Keil project');
     const workspaceRoot = await testProjectOwnershipAndRestore();
+    await testEmptyTargetAndFolderRename(workspaceRoot);
+    await testMultiRootProjectSettings(workspaceRoot);
     await testArmCompilerCpu(workspaceRoot);
     await testDownloadToolControls(workspaceRoot);
     console.log('Smoke test passed: project ownership and restore, directory imports, target isolation, CPU macros, shortcuts, compile/download and project editing.');
