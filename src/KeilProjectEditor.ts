@@ -645,6 +645,7 @@ function includePathText(value: any): string {
 export interface KeilDownloadConfiguration {
     cpuDll: string;
     mode: 'debug' | 'external' | 'separate';
+    missingMonitor?: boolean;
     driver: string;
 }
 
@@ -694,16 +695,17 @@ export async function readKeilDownloadConfiguration(projectPath: string, targetN
     const utilities = options?.Utilities;
     const mode = flashMode(utilities);
     const fallback = includePathText(utilities?.Flash2).trim();
-    let driver = mode === 'external' ? '' : fallback;
+    let driver = mode === 'separate' ? fallback : '';
     if (mode === 'debug') {
         const buffer = readOptionsBuffer(optionsPath);
         if (buffer) {
             const opt = await findNamedTarget(decodeUtf8Project(buffer), true, targetName, true);
-            driver = includePathText(opt.data?.TargetOption?.DebugOpt?.pMon).trim() || fallback;
+            driver = includePathText(opt.data?.TargetOption?.DebugOpt?.pMon).trim();
         }
     }
     return { cpuDll: (includePathText(options?.DllOption?.TargetDllName) ||
-        includePathText(options?.DllOption?.SimDllName)).trim(), mode, driver };
+        includePathText(options?.DllOption?.SimDllName)).trim(), mode,
+        ...(mode === 'debug' && !driver ? { driver: fallback, missingMonitor: true } : { driver }) };
 }
 
 function elementWithText(xml: string, element: XmlElement, value: string): string {

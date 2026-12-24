@@ -1,6 +1,6 @@
 import * as vscode from 'vscode';
 import { readKeilDownloadConfiguration } from './KeilProjectEditor';
-import { detectDriver, probeModeKey, useAutoProbe, canDetectProbe, debugDriverLabel, getProbeConnection, queryWindowsUsbDevices } from './KeilDownloadTools';
+import { detectDriver, driverKey, probeModeKey, useAutoProbe, canDetectProbe, debugDriverLabel, getProbeConnection, queryWindowsUsbDevices } from './KeilDownloadTools';
 
 interface DownloadTarget {
     projectPath: string;
@@ -14,7 +14,8 @@ export class KeilDownloadStatus implements vscode.Disposable {
     private refreshing = false;
     private needsRefresh = false;
 
-    constructor(private state: vscode.Memento, private uv4: () => string) {
+    constructor(private state: vscode.Memento, private uv4: () => string,
+        private applyProbe: (selection: DownloadTarget, stillActive: () => boolean) => Promise<void>) {
         this.item.command = 'project.selectDownloadTool';
     }
 
@@ -46,7 +47,7 @@ export class KeilDownloadStatus implements vscode.Disposable {
                 this.needsRefresh = false;
                 this.refresh();
             } else {
-                this.timer = setTimeout(() => this.refresh(), 5000);
+                this.timer = setTimeout(() => this.refresh(), 2000);
                 this.timer.unref();
             }
         });
@@ -54,15 +55,20 @@ export class KeilDownloadStatus implements vscode.Disposable {
 
     private async update(selection: DownloadTarget): Promise<void> {
         try {
-            const config = await readKeilDownloadConfiguration(selection.projectPath, selection.targetName);
+            let config = await readKeilDownloadConfiguration(selection.projectPath, selection.targetName);
             const title = selection.targetName + ' · 点击切换 Keil 下载工具';
             const preference = this.state.get<boolean>(probeModeKey(selection.projectPath, selection.targetName));
             const auto = useAutoProbe(preference, config.mode, config.driver);
             const devices = auto || canDetectProbe(config.driver) ? await queryWindowsUsbDevices() : undefined;
             const detected = auto ? await detectDriver(this.uv4(), config.cpuDll, config.driver, devices) : undefined;
-            const driver = detected?.dll || config.driver;
+            if (this.selection !== selection || this.needsRefresh) { return; }
+            if (detected && (config.mode !== 'debug' || config.missingMonitor || driverKey(config.driver) !== driverKey(detected.dll))) {
+                await this.applyProbe(selection, () => this.selection === selection && !this.needsRefresh);
+                config = await readKeilDownloadConfiguration(selection.projectPath, selection.targetName);
+            }
+            const driver = config.driver;
             const prefix = auto ? '$(plug) 自动 · ' : '$(plug) ';
-            if (this.selection !== selection) { return; }
+            if (this.selection !== selection || this.needsRefresh) { return; }
             if (!driver) {
                 this.item.text = prefix + (config.mode === 'external' ? '外部下载工具' : '选择下载工具');
                 this.item.tooltip = title;
@@ -70,11 +76,11 @@ export class KeilDownloadStatus implements vscode.Disposable {
             }
             const state = getProbeConnection(driver, devices);
             this.item.text = prefix + debugDriverLabel(driver) + ' · ' + state.text;
-            this.item.tooltip = title + (auto ? (detected ? '\n下载前会重新识别并应用驱动。' :
+            this.item.tooltip = title + (auto ? (detected && driverKey(driver) === driverKey(detected.dll) ? '\n当前 Target 已使用此驱动，插拔后自动切换。' :
                 '\n未匹配到可用驱动，沿用工程配置。') : '\n使用工程指定的驱动。') + '\n' + state.detail + '\n目标板的 SWD/JTAG 通信情况可在 Keil 下载输出中查看。';
         } catch (error) {
-            if (this.selection !== selection) { return; }
-            this.item.text = '$(plug) 下载工具 · 状态未知';
+            if (this.selection !== selection || this.needsRefresh) { return; }
+            this.item.text = '$(plug) 下载工具 · 等待重试';
             this.item.tooltip = (<Error>error).message;
         }
     }

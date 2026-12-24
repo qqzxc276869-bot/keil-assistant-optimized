@@ -624,16 +624,22 @@ async function testDownloadToolControls(root) {
             }
             assert.ok(item.text.includes(text), 'Expected ' + text + ', got ' + item.text);
         };
-        await waitForStatus('自动 · J-Link · USB 已连接');
-        assert.ok(fs.readFileSync(options, 'utf8').includes('<pMon>' + stLinkDll + '</pMon>'));
-        await commands.get('project.download')();
-        assert.ok(fs.readFileSync(options, 'utf8').includes('<pMon>' + jLinkDll + '</pMon>'));
-        finishTask();
-        await new Promise(resolve => setImmediate(resolve));
-        usb = [stDevice];
-
         const taskCount = () => events.filter(value => value === 'task').length;
         const count = taskCount();
+        const assertDriver = dll => assert.ok(fs.readFileSync(options, 'utf8').includes('<pMon>' + dll + '</pMon>'));
+        await waitForStatus('自动 · J-Link · USB 已连接');
+        assertDriver(jLinkDll);
+        usb = [];
+        await waitForStatus('J-Link · 未检测到 USB', 200);
+        assertDriver(jLinkDll);
+        vscode.workspace.textDocuments = [{ fileName: options, isDirty: true }];
+        usb = [stDevice];
+        await waitForStatus('等待重试', 200);
+        assertDriver(jLinkDll);
+        vscode.workspace.textDocuments = [];
+        await waitForStatus('自动 · ST-Link · USB 已连接', 200);
+        assertDriver(stLinkDll);
+        assert.strictEqual(taskCount(), count, 'Plugging in probes must not start a download');
         quickPickSelection = choice => choice.driver?.dll === jLinkDll;
         await commands.get('project.selectDownloadTool')();
         assert.strictEqual(taskCount(), count, 'Changing the driver must not flash the device');
@@ -655,6 +661,8 @@ async function testDownloadToolControls(root) {
         quickPickSelection = choice => choice.label.includes('自动识别');
         await commands.get('project.selectDownloadTool')();
         await waitForStatus('自动 · ST-Link · USB 已连接');
+        assertDriver(stLinkDll);
+        assert.strictEqual(taskCount(), count + 2);
         await commands.get('project.download')();
         assert.ok(fs.readFileSync(options, 'utf8').includes('<pMon>' + stLinkDll + '</pMon>'));
         finishTask();

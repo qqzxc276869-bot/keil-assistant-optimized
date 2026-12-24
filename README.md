@@ -2,9 +2,9 @@
 
 此仓库由 [Goal / qqzxc276869-bot](https://github.com/qqzxc276869-bot) 维护，基于 [原版 Keil Assistant](https://github.com/github0null/keil-assistant) 开发，改进了深层 Keil 工程的发现、VS Code 编译和工程文件管理。原版由 cl 开发，以 [MIT 许可证](./LICENSE)发布；本仓库保留原版权声明和许可证。此优化版与原作者发布的 VS Code Marketplace 版本不同。
 
-## 1.7.34 新增下载器自动识别
+## 1.7.35 插上下载器就自动切换
 
-在 Windows 上打开 Keil MDK 的 `.uvprojx` 工程，接入 ST-Link、J-Link 或 CMSIS-DAP 后即可直接下载。状态栏会显示识别结果，例如 **自动 · CMSIS-DAP · USB 已连接**。点击插头图标可以为当前 Target 手动固定驱动，或切回 **自动识别**。
+在 Windows 上打开 Keil MDK 的 `.uvprojx` 工程，接入 ST-Link、J-Link 或 CMSIS-DAP，插件会自动切换当前 Target 的驱动。无需点击下载，也不会自动烧录。状态栏会显示识别结果，例如 **自动 · CMSIS-DAP · USB 已连接**。点击插头图标可以为当前 Target 手动固定驱动，或切回 **自动识别**。
 
 ## 相比原版的改动
 
@@ -41,7 +41,7 @@
 
 ### 自动识别与手动选择下载器
 
-Windows 下默认自动识别 ST-Link、J-Link、CMSIS-DAP 等 USB 下载器。状态栏约每 5 秒刷新，插拔设备不会改写工程。直接下载、编译下载和重新编译下载都会在下载前重新识别，必要时更新当前 Target 的 Keil 驱动配置。
+Windows 下默认自动识别 ST-Link、J-Link、CMSIS-DAP 等 USB 下载器。打开工程、切换 Target 时立即检测，之后约每 2 秒检查一次。匹配后自动更新当前 Target 的 .uvoptx，必要时同步 .uvprojx 中的下载模式。直接下载、编译下载和重新编译下载都会在下载前重新识别，必要时更新当前 Target 的 Keil 驱动配置。
 
 - 点击底部插头选择具体驱动即可手动固定，当前工作区按工程和 Target 记住选择。点「自动识别」可恢复。
 - 多种下载器同时连接时优先沿用已连接的工程驱动，否则按 Keil 驱动列表顺序匹配。相同型号的设备由 Keil 选择具体序列号。
@@ -86,7 +86,7 @@ Keil Assistant 在 VS Code 中显示 Keil C51/ARM 工程，并通过 Keil uVisio
 
 - **工程文件改名与移动** 在 VS Code 资源管理器中改名或移动已加入工程的文件，插件会同步更新各个已打开工程中的引用和文件名，保留原分组与单文件编译选项。移动目录时也会更新 Target、分组和单文件的 C/C++ 与汇编搜索路径。目录改名只调整原有引用。多个工程共用一个工作区时，自动导入会尊重其他工程的目录归属。选择使用相邻工程的头文件时，插件才会将其目录写入当前 Target。
 
-- **切换下载工具**：点击 VS Code 底部的插头图标，或右键 Keil 工程树中的 Target，选择 **切换 Keil 下载工具**。列表使用本机 Keil 为此内核安装的驱动。插件保存到所选 Target，并让 Keil 下载使用该调试驱动。状态栏每约五秒更新 Windows 识别到的 USB 状态。目标板的 SWD/JTAG 通信结果可在 Keil 下载输出中查看。
+- **切换下载工具**：点击 VS Code 底部的插头图标，或右键 Keil 工程树中的 Target，选择 **切换 Keil 下载工具**。列表使用本机 Keil 为此内核安装的驱动。插件保存到所选 Target，并让 Keil 下载使用该调试驱动。状态栏约每两秒更新 Windows 识别到的 USB 状态。目标板的 SWD/JTAG 通信结果可在 Keil 下载输出中查看。
 
 - **新文件自动加入 Keil 工程**：在 VS Code 资源管理器中新建 `.c` 文件并首次保存后，插件按文件所在目录确定已加载的 Keil 工程、Target 和分组。从 Windows 文件资源管理器拖入工作区文件夹的 `.c` 文件也会被监听并自动加入；`.h` 文件不会写入分组，同目录有头文件时会补充 Keil 搜索路径。若已有分组对应上级文件夹，例如 `SYSTEM` 分组已包含 `SYSTEM/delay` 中的文件，新放入 `SYSTEM/lcd` 的 `.c` 文件也会归入 `SYSTEM`。没有父级归属时，才尝试同名分组或在唯一工程目标下新建分组。多个工程或目标无法唯一确定时会请你选择；首次选择的目录归属会被记住。需要更换分组时，按 `Ctrl+Shift+P` 搜索 **清除自动添加的文件夹分组记录**。可以通过 `KeilAssistant.Project.AutoAddNewFiles` 关闭自动添加。
 
