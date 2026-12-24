@@ -2,6 +2,10 @@
 
 This repository is maintained by [Goal / qqzxc276869-bot](https://github.com/qqzxc276869-bot) and builds on the [original Keil Assistant](https://github.com/github0null/keil-assistant). It improves nested-project discovery, VS Code builds, and project-file management. The original was developed by cl under the [MIT License](./LICENSE); this repository retains its copyright and license notice. This optimized build is separate from the original author's VS Code Marketplace release.
 
+## New in 1.7.34
+
+On Windows, Keil MDK `.uvprojx` projects can automatically use a connected ST-Link, J-Link or CMSIS-DAP probe. Click the plug icon to pin a driver per target or return to automatic detection. The picker screenshot below shows the previous version.
+
 ## Changes from the original
 
 The original workflow required creating groups and adding files in Keil, then saving the project so the extension could refresh. This version adds:
@@ -37,7 +41,7 @@ The status bar shows the current project and target, the Build and Download and 
 
 ### Select a Keil download tool
 
-Click the plug icon to select an installed driver for the current target, such as ST-Link, J-Link, or CMSIS-DAP.
+On Windows the extension detects ST-Link, J-Link, CMSIS-DAP and other supported USB probes before each download. Click the plug icon to pin a driver for this target or restore automatic detection. The extension keeps the project configuration if no compatible probe is found.
 
 ![The Template target's download tool picker lists the installed drivers and marks ST-Link as current](https://raw.githubusercontent.com/qqzxc276869-bot/keil-assistant-optimized/v1.7.33/res/preview/optimized/select-keil-download-tool.png)
 

@@ -1,6 +1,6 @@
 import * as vscode from 'vscode';
 import { readKeilDownloadConfiguration } from './KeilProjectEditor';
-import { canDetectProbe, debugDriverLabel, getProbeConnection, queryWindowsUsbDevices } from './KeilDownloadTools';
+import { detectDriver, probeModeKey, useAutoProbe, canDetectProbe, debugDriverLabel, getProbeConnection, queryWindowsUsbDevices } from './KeilDownloadTools';
 
 interface DownloadTarget {
     projectPath: string;
@@ -14,7 +14,7 @@ export class KeilDownloadStatus implements vscode.Disposable {
     private refreshing = false;
     private needsRefresh = false;
 
-    constructor() {
+    constructor(private state: vscode.Memento, private uv4: () => string) {
         this.item.command = 'project.selectDownloadTool';
     }
 
@@ -56,16 +56,22 @@ export class KeilDownloadStatus implements vscode.Disposable {
         try {
             const config = await readKeilDownloadConfiguration(selection.projectPath, selection.targetName);
             const title = selection.targetName + ' · 点击切换 Keil 下载工具';
-            const devices = canDetectProbe(config.driver) ? await queryWindowsUsbDevices() : undefined;
+            const preference = this.state.get<boolean>(probeModeKey(selection.projectPath, selection.targetName));
+            const auto = useAutoProbe(preference, config.mode, config.driver);
+            const devices = auto || canDetectProbe(config.driver) ? await queryWindowsUsbDevices() : undefined;
+            const detected = auto ? await detectDriver(this.uv4(), config.cpuDll, config.driver, devices) : undefined;
+            const driver = detected?.dll || config.driver;
+            const prefix = auto ? '$(plug) 自动 · ' : '$(plug) ';
             if (this.selection !== selection) { return; }
-            if (config.mode === 'external' || !config.driver) {
-                this.item.text = '$(plug) ' + (config.mode === 'external' ? '外部下载工具' : '选择下载工具');
+            if (!driver) {
+                this.item.text = prefix + (config.mode === 'external' ? '外部下载工具' : '选择下载工具');
                 this.item.tooltip = title;
                 return;
             }
-            const state = getProbeConnection(config.driver, devices);
-            this.item.text = '$(plug) ' + debugDriverLabel(config.driver) + ' · ' + state.text;
-            this.item.tooltip = title + '\n' + state.detail + '\n目标板的 SWD/JTAG 通信情况可在 Keil 下载输出中查看。';
+            const state = getProbeConnection(driver, devices);
+            this.item.text = prefix + debugDriverLabel(driver) + ' · ' + state.text;
+            this.item.tooltip = title + (auto ? (detected ? '\n下载前会重新识别并应用驱动。' :
+                '\n未匹配到可用驱动，沿用工程配置。') : '\n使用工程指定的驱动。') + '\n' + state.detail + '\n目标板的 SWD/JTAG 通信情况可在 Keil 下载输出中查看。';
         } catch (error) {
             if (this.selection !== selection) { return; }
             this.item.text = '$(plug) 下载工具 · 状态未知';

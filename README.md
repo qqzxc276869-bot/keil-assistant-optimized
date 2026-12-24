@@ -2,6 +2,10 @@
 
 此仓库由 [Goal / qqzxc276869-bot](https://github.com/qqzxc276869-bot) 维护，基于 [原版 Keil Assistant](https://github.com/github0null/keil-assistant) 开发，改进了深层 Keil 工程的发现、VS Code 编译和工程文件管理。原版由 cl 开发，以 [MIT 许可证](./LICENSE)发布；本仓库保留原版权声明和许可证。此优化版与原作者发布的 VS Code Marketplace 版本不同。
 
+## 1.7.34 新增下载器自动识别
+
+在 Windows 上打开 Keil MDK 的 `.uvprojx` 工程，接入 ST-Link、J-Link 或 CMSIS-DAP 后即可直接下载。状态栏会显示识别结果，例如 **自动 · CMSIS-DAP · USB 已连接**。点击插头图标可以为当前 Target 手动固定驱动，或切回 **自动识别**。
+
 ## 相比原版的改动
 
 原版需要在 Keil 中创建分组、添加文件，再保存工程供插件刷新。本版本增加了以下操作：
@@ -35,9 +39,15 @@
 
 ![底部状态栏显示 Template 目标、两个编译下载按钮和 ST-Link USB 状态](https://raw.githubusercontent.com/qqzxc276869-bot/keil-assistant-optimized/v1.7.33/res/preview/optimized/keil-status-bar.png)
 
-### 切换 Keil 下载工具
+### 自动识别与手动选择下载器
 
-点击底部的插头图标，可为当前 Target 选择已安装的 ST-Link、J-Link、CMSIS-DAP 等驱动。
+Windows 下默认自动识别 ST-Link、J-Link、CMSIS-DAP 等 USB 下载器。状态栏约每 5 秒刷新，插拔设备不会改写工程。直接下载、编译下载和重新编译下载都会在下载前重新识别，必要时更新当前 Target 的 Keil 驱动配置。
+
+- 点击底部插头选择具体驱动即可手动固定，当前工作区按工程和 Target 记住选择。点「自动识别」可恢复。
+- 多种下载器同时连接时优先沿用已连接的工程驱动，否则按 Keil 驱动列表顺序匹配。相同型号的设备由 Keil 选择具体序列号。
+- 未匹配到可用驱动时保留工程配置。外部工具、仿真和未识别的自定义驱动默认保留，可手动开启自动识别。
+
+下图为 1.7.33 的手动选择界面，1.7.34 在列表顶部新增了「自动识别」。
 
 ![Template 目标的下载工具选择列表，当前工具标记为 ST-Link](https://raw.githubusercontent.com/qqzxc276869-bot/keil-assistant-optimized/v1.7.33/res/preview/optimized/select-keil-download-tool.png)
 

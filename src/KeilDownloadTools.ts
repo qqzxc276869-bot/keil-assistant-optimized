@@ -95,7 +95,7 @@ const probeFamilies: ProbeFamily[] = [
         usb: /^VID_0483&PID_(?:374[8abdef]|375[23457])(?:&MI_00)?$/i },
     { label: 'J-Link', driver: /jl2cm3|jltagdi|jlink|j-link|j-trace/i, name: /\bj[- ]?(?:link|trace)\b/i,
         usb: /^VID_1366&PID_(?:010[1-8]|10[126][0-9a-f])(?:&MI_[0-9a-f]{2})?$/i },
-    { label: 'CMSIS-DAP', driver: /cmsis[_ -](?:agdi|dap)/i, name: /\bcmsis[-_ ]dap\b/i },
+    { label: 'CMSIS-DAP', driver: /cmsis[_ -](?:agdi|dap)/i, name: /(?:^|[^a-z0-9])(?:cmsis[-_ ]?dap|daplink)(?:v[12])?(?![a-z0-9])/i },
     { label: 'ULINKplus', driver: /ulpl2cm3|ulinkplus/i, name: /\bulink\s*plus\b/i,
         usb: /^VID_C251&PID_2750(?:&MI_00)?$/i },
     { label: 'ULINKpro', driver: /ulp2|ulink\s*pro/i, name: /\bulink\s*pro\b/i,
@@ -183,7 +183,7 @@ export function canDetectProbe(dll: string): boolean {
 }
 
 export function getProbeConnection(dll: string, devices: WindowsUsbDevice[] | undefined):
-    { text: string; detail: string } {
+    { text: string; detail: string; connected?: boolean } {
     if (isModelDriver(dll)) { return { text: '仿真', detail: '该驱动用于 Cortex-M 仿真。' }; }
     const family = probeFamily(dll);
     if (!family) { return { text: 'USB 状态未知', detail: '此驱动暂无法自动识别 USB 设备。' }; }
@@ -207,7 +207,23 @@ export function getProbeConnection(dll: string, devices: WindowsUsbDevice[] | un
     }
     const working = matches.find((device) => !device.problem);
     if (working) {
-        return { text: 'USB 已连接', detail: working.name || 'Windows 已检测到下载器。' };
+        return { connected: true, text: 'USB 已连接', detail: working.name || 'Windows 已检测到下载器。' };
     }
     return { text: 'USB 设备异常', detail: 'Windows 设备管理器错误代码 ' + matches[0].problem };
+}
+
+export function probeModeKey(projectPath: string, targetName: string): string {
+    return 'keil.autoProbe.' + JSON.stringify([path.win32.normalize(projectPath).toLowerCase(), targetName]);
+}
+
+export function useAutoProbe(preference: boolean | undefined, mode: string, driver: string): boolean {
+    return preference ?? (mode !== 'external' && (!driver || canDetectProbe(driver)));
+}
+
+export async function detectDriver(uv4: string, cpuDll: string, current: string, devices?: WindowsUsbDevice[]) {
+    if (!devices?.length || !cpuDll) { return undefined; }
+    const drivers = await getInstalledDebugDrivers(uv4, cpuDll);
+    const candidates = drivers.filter(driver => getProbeConnection(driver.dll, devices).connected);
+    // Keep the active driver when several supported probes are plugged in.
+    return candidates.find(driver => driverKey(driver.dll) === driverKey(current)) || candidates[0];
 }

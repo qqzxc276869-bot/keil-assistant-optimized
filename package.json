@@ -1,8 +1,8 @@
 {
     "name": "keil-assistant-optimized-276869",
     "displayName": "Keil Assistant (优化版) · Goal",
-    "description": "在 VS Code 中管理和编译 Keil uVision 工程",
-    "version": "1.7.33",
+    "description": "在 VS Code 中管理、编译和下载 Keil 工程。Windows 下自动识别 ST-Link、J-Link、CMSIS-DAP 等下载器，也可按 Target 手动固定驱动。",
+    "version": "1.7.34",
     "publisher": "qqzxc276869-bot",
     "author": {
         "name": "Goal",

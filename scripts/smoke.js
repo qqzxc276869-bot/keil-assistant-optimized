@@ -601,6 +601,14 @@ async function testDownloadToolControls(root) {
     const tools = require(path.join(extensionRoot, 'dist', 'src', 'KeilDownloadTools'));
     const enumerate = tools.queryWindowsUsbDevices;
     let usb = [{ id: 'USB\\VID_1366&PID_0101\\test', name: 'SEGGER J-Link', problem: 0 }];
+    const stDevice = { id: 'USB\\VID_0483&PID_3748\\test', name: 'ST-Link', problem: 0 };
+    const detect = (current, devices) => tools.detectDriver(uv4, 'SARMCM3.DLL', current, devices);
+    assert.strictEqual((await detect(jLinkDll, [stDevice, ...usb])).dll, jLinkDll);
+    assert.strictEqual((await detect(stLinkDll, [{ ...stDevice, problem: 28 }, ...usb])).dll, jLinkDll);
+    assert.strictEqual(await detect(stLinkDll, []), undefined);
+    assert.strictEqual(await detect(stLinkDll, [{ id: 'USB', name: 'DAPLink' }]), undefined);
+    assert.strictEqual(tools.useAutoProbe(undefined, 'external', ''), false);
+    assert.strictEqual(tools.useAutoProbe(undefined, 'debug', 'DbgFM.dll'), false);
     tools.queryWindowsUsbDevices = async () => usb;
     mdkExePath = uv4;
     try {
@@ -616,7 +624,13 @@ async function testDownloadToolControls(root) {
             }
             assert.ok(item.text.includes(text), 'Expected ' + text + ', got ' + item.text);
         };
-        await waitForStatus('ST-Link · 未检测到 USB');
+        await waitForStatus('自动 · J-Link · USB 已连接');
+        assert.ok(fs.readFileSync(options, 'utf8').includes('<pMon>' + stLinkDll + '</pMon>'));
+        await commands.get('project.download')();
+        assert.ok(fs.readFileSync(options, 'utf8').includes('<pMon>' + jLinkDll + '</pMon>'));
+        finishTask();
+        await new Promise(resolve => setImmediate(resolve));
+        usb = [stDevice];
 
         const taskCount = () => events.filter(value => value === 'task').length;
         const count = taskCount();
@@ -624,16 +638,28 @@ async function testDownloadToolControls(root) {
         await commands.get('project.selectDownloadTool')();
         assert.strictEqual(taskCount(), count, 'Changing the driver must not flash the device');
         assert.ok(fs.readFileSync(options, 'utf8').includes('<pMon>' + jLinkDll + '</pMon>'));
-        await waitForStatus('J-Link · USB 已连接');
+        await waitForStatus('J-Link · 未检测到 USB');
+        assert.ok(!item.text.includes('自动'));
+        await commands.get('project.download')();
+        assert.ok(fs.readFileSync(options, 'utf8').includes('<pMon>' + jLinkDll + '</pMon>'));
+        finishTask();
+        await new Promise(resolve => setImmediate(resolve));
 
         await commands.get('project.build')();
-        assert.strictEqual(taskCount(), count + 1);
+        assert.strictEqual(taskCount(), count + 2);
         quickPickSelection = choice => choice.driver?.dll === stLinkDll;
         await commands.get('project.selectDownloadTool')();
         assert.ok(fs.readFileSync(options, 'utf8').includes('<pMon>' + jLinkDll + '</pMon>'));
         finishTask();
+        await new Promise(resolve => setImmediate(resolve));
+        quickPickSelection = choice => choice.label.includes('自动识别');
+        await commands.get('project.selectDownloadTool')();
+        await waitForStatus('自动 · ST-Link · USB 已连接');
+        await commands.get('project.download')();
+        assert.ok(fs.readFileSync(options, 'utf8').includes('<pMon>' + stLinkDll + '</pMon>'));
+        finishTask();
         usb = [];
-        await waitForStatus('J-Link · 未检测到 USB', 350);
+        await waitForStatus('ST-Link · 未检测到 USB', 350);
     } finally {
         tools.queryWindowsUsbDevices = enumerate;
         mdkExePath = process.execPath;

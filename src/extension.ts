@@ -13,7 +13,7 @@ import { addFilesWithIncludePaths, addIncludeDirectoryToKeilProject, createGroup
     getKeilFileType, hasMovedKeilIncludePath, readKeilDownloadConfiguration, removeFileFromKeilProject,
     removeGroupFromKeilProject, FileMove, renamedPath, renameKeilFileReferences, setKeilDownloadDriver,
     SUPPORTED_KEIL_FILE_EXTENSIONS } from './KeilProjectEditor';
-import { driverKey, generateKeilDefaultOptions, getInstalledDebugDrivers } from './KeilDownloadTools';
+import { detectDriver, probeModeKey, useAutoProbe, queryWindowsUsbDevices, driverKey, generateKeilDefaultOptions, getInstalledDebugDrivers } from './KeilDownloadTools';
 import { KeilDownloadStatus } from './KeilDownloadStatus';
 import { CppConfiguration, updateCppConfigurationsFile } from './CppConfigWriter';
 import { parseKeilBuildDiagnostics } from './KeilBuildDiagnostics';
@@ -35,7 +35,7 @@ export function activate(context: vscode.ExtensionContext) {
     const rebuildStatus = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 38);
     const downloadStatus = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 37);
     const rebuildDownloadStatus = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 36);
-    const downloadToolStatus = new KeilDownloadStatus();
+    const downloadToolStatus = new KeilDownloadStatus(context.workspaceState, () => ResourceManager.getInstance().getArmUV4Path());
     subscriber.push(targetStatus, buildStatus, rebuildStatus, downloadStatus, rebuildDownloadStatus, downloadToolStatus);
     buildStatus.text = '$(tools)';
     buildStatus.tooltip = '编译当前 Keil 目标';
@@ -153,8 +153,9 @@ export function activate(context: vscode.ExtensionContext) {
         }
     }));
 
-    subscriber.push(vscode.commands.registerCommand('project.download', (item: IView) => {
-        prjExplorer.getTarget(item)?.download();
+    subscriber.push(vscode.commands.registerCommand('project.download', async (item: IView) => {
+        const target = prjExplorer.getTarget(item);
+        if (target) { (await prjExplorer.prepareDownload(target))?.download(); }
     }));
     subscriber.push(vscode.commands.registerCommand('project.selectDownloadTool', async (item?: IView) => {
         await prjExplorer.selectDownloadTool(item);
@@ -176,7 +177,7 @@ export function activate(context: vscode.ExtensionContext) {
             vscode.window.showWarningMessage('Keil 工程或目标已关闭，已取消下载。');
             return;
         }
-        await fresh.download();
+        await (await prjExplorer.prepareDownload(fresh))?.download();
     };
     subscriber.push(vscode.commands.registerCommand('project.buildAndDownload',
         (item?: IView) => compileAndDownload(item, false)));
@@ -2631,6 +2632,47 @@ class ProjectExplorer implements vscode.TreeDataProvider<IView> {
         this.setCurrentProject(selected.project, selected.target.targetName);
     }
 
+    async prepareDownload(target: Target): Promise<Target | undefined> {
+        const project = this.prjList.get(target.prjID);
+        if (!project || project !== target.project) { return undefined; }
+        const projectPath = project.uvprjFile.path;
+        if (!(target instanceof ArmTarget) || !/\.uvprojx$/i.test(projectPath)) { return target; }
+        const name = target.targetName;
+        const key = probeModeKey(projectPath, name);
+        try {
+            await this.serializeProjectEdit(project, async () => {
+                const preference = this.context.workspaceState.get<boolean>(key);
+                if (preference === false) { return; }
+                const config = await readKeilDownloadConfiguration(projectPath, name);
+                if (!useAutoProbe(preference, config.mode, config.driver) || !config.cpuDll) { return; }
+                const uv4 = ResourceManager.getInstance().getArmUV4Path();
+                const driver = await detectDriver(uv4, config.cpuDll, config.driver, await queryWindowsUsbDevices());
+                if (!driver || (config.mode === 'debug' && driverKey(config.driver) === driverKey(driver.dll))) { return; }
+                const check = () => {
+                    if (!this.getLiveTarget(target) || project.getTargets().some(t => t.hasRunningTask())) {
+                        throw new Error('工程已关闭或有正在运行的任务。');
+                    }
+                    const paths = [projectPath, projectPath.replace(/\.uvprojx$/i, '.uvoptx')].map(driverKey);
+                    if (vscode.workspace.textDocuments?.some(doc => doc.isDirty && paths.includes(driverKey(doc.fileName)))) {
+                        throw new Error('请先保存 Keil 工程和调试选项文件。');
+                    }
+                };
+                check();
+                const current = await readKeilDownloadConfiguration(projectPath, name);
+                if (current.cpuDll !== config.cpuDll || current.mode !== config.mode ||
+                    current.driver !== config.driver || ResourceManager.getInstance().getArmUV4Path() !== uv4) {
+                    throw new Error('Keil 配置已变化，请重新下载。');
+                }
+                await setKeilDownloadDriver(projectPath, name, driver.dll,
+                    device => generateKeilDefaultOptions(uv4, device), check);
+            });
+            return this.getLiveTarget(target);
+        } catch (error) {
+            vscode.window.showWarningMessage('自动选择下载工具失败，已取消下载：' + (<Error>error).message);
+            return undefined;
+        }
+    }
+
     async selectDownloadTool(view?: IView) {
         const target = this.getTarget(view);
         if (!target) { return; }
@@ -2655,24 +2697,35 @@ class ProjectExplorer implements vscode.TreeDataProvider<IView> {
             if (!drivers.length) {
                 throw new Error('TOOLS.INI 中没有适用于当前 Target 的已安装 Keil 调试驱动。');
             }
-            const selected = await vscode.window.showQuickPick(drivers.map((driver) => ({
+            const key = probeModeKey(projectPath, targetName);
+            const auto = useAutoProbe(this.context.workspaceState.get<boolean>(key), config.mode, config.driver);
+            const selected = await vscode.window.showQuickPick([{
+                label: '$(plug) 自动识别',
+                description: auto ? '当前模式' : '',
+                detail: '下载前匹配已连接的 USB 下载器，未匹配时沿用工程配置',
+                driver: undefined
+            }, ...drivers.map(driver => ({
                 label: driver.label,
-                description: driverKey(driver.dll) === driverKey(config.driver) ? '当前下载工具' : undefined,
-                detail: driver.dll,
+                description: driverKey(driver.dll) === driverKey(config.driver) ? '工程当前驱动' : '',
+                detail: '手动固定 · ' + driver.dll,
                 driver
-            })), {
-                placeHolder: targetName + (config.mode === 'debug' ? ' · 选择 Keil 下载工具' : ' · 选择驱动并让下载使用该驱动')
-            });
+            }))], { placeHolder: targetName + ' · 自动识别或手动固定下载工具' });
             if (!selected) { return; }
+            const driver = selected.driver;
             await this.serializeProjectEdit(project, async () => {
                 checkTarget();
+                if (!driver) {
+                    await this.context.workspaceState.update(key, true);
+                    return;
+                }
                 if (!await vscode.workspace.saveAll()) { return; }
                 const current = await readKeilDownloadConfiguration(projectPath, targetName);
                 if (current.cpuDll !== config.cpuDll || ResourceManager.getInstance().getArmUV4Path() !== uv4) {
                     throw new Error('Keil 安装路径或当前 Target 的 CPU 驱动已变化，请重新选择。');
                 }
-                const changed = await setKeilDownloadDriver(projectPath, targetName, selected.driver.dll,
+                const changed = await setKeilDownloadDriver(projectPath, targetName, driver.dll,
                     (device) => generateKeilDefaultOptions(uv4, device), checkTarget);
+                await this.context.workspaceState.update(key, false);
                 if (changed) {
                     vscode.window.setStatusBarMessage('$(check) ' + targetName + ' 下载工具已切换为 ' + selected.label, 4000);
                 }
