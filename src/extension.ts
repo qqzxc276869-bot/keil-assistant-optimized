@@ -13,12 +13,17 @@ import { addFilesWithIncludePaths, addIncludeDirectoryToKeilProject, createGroup
     getKeilFileType, hasMovedKeilIncludePath, readKeilDownloadConfiguration, removeFileFromKeilProject,
     removeGroupFromKeilProject, FileMove, renamedPath, renameKeilFileReferences, setKeilDownloadDriver,
     SUPPORTED_KEIL_FILE_EXTENSIONS } from './KeilProjectEditor';
-import { detectDriver, probeModeKey, useAutoProbe, queryWindowsUsbDevices, driverKey, generateKeilDefaultOptions, getInstalledDebugDrivers } from './KeilDownloadTools';
+import { detectDriver, probeModeKey, useAutoProbe, queryWindowsUsbDevices, driverKey, generateKeilDefaultOptions, getInstalledDebugDrivers, debugDriverLabel, getProbeConnection, WindowsUsbDevice } from './KeilDownloadTools';
 import { KeilDownloadStatus } from './KeilDownloadStatus';
 import { CppConfiguration, updateCppConfigurationsFile } from './CppConfigWriter';
 import { parseKeilBuildDiagnostics } from './KeilBuildDiagnostics';
 import { findHeaderCandidates, HeaderSearchResult, headerSearchRoots,
     missingHeadersFromBuildLog } from './HeaderPathResolver';
+import { ensureKeilLauncherFile, isKeilLauncherFile, parseKeilLauncherText,
+    readKeilLauncherFile, resolveWorkspaceRootForProject, syncWindowsLauncherAssociation } from './KeilWorkspaceLauncher';
+import { getExistingLauncherPath, KeilBuildRunResult, KeilDownloadRunResult, KeilLanguageModelHost,
+    KeilSelectTargetResult, KeilToolDownloadInfo, KeilToolProjectInfo, KeilToolTargetInfo,
+    matchKeilProject, matchKeilTarget, registerKeilLanguageModelTools } from './KeilLanguageModelTools';
 
 export function activate(context: vscode.ExtensionContext) {
 
@@ -27,7 +32,8 @@ export function activate(context: vscode.ExtensionContext) {
     // init resource
     ResourceManager.getInstance(context);
 
-    const prjExplorer = new ProjectExplorer(context);
+    let onDownloadToolChanged: (() => void) | undefined;
+    const prjExplorer = new ProjectExplorer(context, () => onDownloadToolChanged?.());
     const subscriber = context.subscriptions;
 
     const targetStatus = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 40);
@@ -105,7 +111,7 @@ export function activate(context: vscode.ExtensionContext) {
             canSelectFolders: false,
             canSelectMany: false,
             filters: {
-                'Keil 工程文件': ['uvproj', 'uvprojx']
+                'Keil 工程文件': ['uvproj', 'uvprojx', 'keilvscode']
             }
         });
 
@@ -113,9 +119,13 @@ export function activate(context: vscode.ExtensionContext) {
             if (uri && uri.length > 0) {
 
                 // load project
-                const uvPrjPath = uri[0].fsPath;
-                await prjExplorer.openProject(uvPrjPath);
-                await prjExplorer.rememberProject(uvPrjPath);
+                const selectedPath = uri[0].fsPath;
+                if (isKeilLauncherFile(selectedPath)) {
+                    await prjExplorer.openFromLauncherFile(selectedPath);
+                } else {
+                    await prjExplorer.openProject(selectedPath);
+                    await prjExplorer.rememberProject(selectedPath);
+                }
             }
         } catch (error) {
             vscode.window.showErrorMessage(`打开 Keil 工程失败：${(<Error>error).message}`);
@@ -131,6 +141,7 @@ export function activate(context: vscode.ExtensionContext) {
     subscriber.push(vscode.commands.registerCommand('project.removeGroup', (item?: FileGroup) => prjExplorer.removeGroup(item)));
     subscriber.push(vscode.commands.registerCommand('project.removeFile', (item?: Source) => prjExplorer.removeFile(item)));
     subscriber.push(vscode.commands.registerCommand('project.forgetAutoAddFolder', () => prjExplorer.forgetAutoAddFolder()));
+    subscriber.push(vscode.commands.registerCommand('project.createLauncher', (item?: IView) => prjExplorer.createLauncherCommand(item)));
 
     subscriber.push(vscode.workspace.onDidCreateFiles((event) => prjExplorer.trackCreatedFiles(event.files)));
     subscriber.push(vscode.workspace.onDidRenameFiles((event) => prjExplorer.trackRenamedFiles(event.files, initialWorkspaceLoad)));
@@ -143,6 +154,14 @@ export function activate(context: vscode.ExtensionContext) {
         prjExplorer.syncExistingFolder(uri, initialWorkspaceLoad)));
     subscriber.push(vscode.workspace.onDidSaveTextDocument((document) =>
         prjExplorer.autoAddSavedFile(document, initialWorkspaceLoad)));
+    if (vscode.workspace.onDidOpenTextDocument) {
+        subscriber.push(vscode.workspace.onDidOpenTextDocument((document) =>
+            prjExplorer.handleOpenedLauncherDocument(document, initialWorkspaceLoad)));
+    }
+    if (vscode.window.onDidChangeActiveTextEditor) {
+        subscriber.push(vscode.window.onDidChangeActiveTextEditor((editor) =>
+            editor ? prjExplorer.handleOpenedLauncherDocument(editor.document, initialWorkspaceLoad) : undefined));
+    }
 
     subscriber.push(vscode.commands.registerCommand('project.close', (item?: IView) => prjExplorer.closeProjectFromCommand(item)));
 
@@ -168,6 +187,7 @@ export function activate(context: vscode.ExtensionContext) {
         await prjExplorer.selectDownloadTool(item);
         downloadToolStatus.refresh();
     }));
+    onDownloadToolChanged = () => downloadToolStatus.refresh();
     const compileAndDownload = async (item: IView | undefined, rebuild: boolean) => {
         const target = prjExplorer.getTarget(item);
         if (!target) { return; }
@@ -204,7 +224,18 @@ export function activate(context: vscode.ExtensionContext) {
     
     subscriber.push(vscode.commands.registerCommand('project.active', (item?: IView) => prjExplorer.activeProject(item)));
 
+    void syncWindowsLauncherAssociation({
+        extensionPath: context.extensionPath,
+        globalStoragePath: context.globalStoragePath,
+        appRoot: vscode.env?.appRoot,
+        execPath: process.execPath
+    }).catch((error) => console.warn('[KeilLauncher] Failed to register Windows file association:', error));
+
     initialWorkspaceLoad = prjExplorer.loadWorkspace();
+    registerKeilLanguageModelTools(context, prjExplorer.createLanguageModelHost(() => initialWorkspaceLoad));
+    if (vscode.window.activeTextEditor) {
+        void prjExplorer.handleOpenedLauncherDocument(vscode.window.activeTextEditor.document, initialWorkspaceLoad);
+    }
 }
 
 export function deactivate() {
@@ -773,6 +804,7 @@ abstract class Target implements IView {
     protected fGroups: FileGroup[];
     protected includes: Set<string>;
     protected defines: Set<string>;
+    protected userDefines: Set<string>;
 
     private uv4LogFile: File;
     private sourceRefStamps = new Map<Source, { mtimeMs: number; ctimeMs: number; size: number }>();
@@ -793,6 +825,7 @@ abstract class Target implements IView {
         this.cppConfigName = `${projectPath.replace(/\\/g, '/')}: ${this.targetName}`;
         this.includes = new Set();
         this.defines = new Set();
+        this.userDefines = new Set();
         this.fGroups = [];
         this.uv4LogFile = new File(this.project.vscodeDir.path + File.sep + 'uv4.log');
     }
@@ -819,6 +852,34 @@ abstract class Target implements IView {
             defines: Array.from(this.defines),
             intelliSenseMode: '${default}'
         };
+    }
+
+    getIncludePaths(): string[] {
+        return Array.from(this.includes);
+    }
+
+    getUserDefines(): string[] {
+        return Array.from(this.userDefines);
+    }
+
+    getDeviceName(): string | undefined {
+        try {
+            return readXmlText(this.targetDOM?.TargetOption?.TargetCommonOption?.Device).trim() || undefined;
+        } catch (error) {
+            return undefined;
+        }
+    }
+
+    getOutputDirectory(): string | undefined {
+        return this.getOutputFolder(this.targetDOM) || undefined;
+    }
+
+    getBuildLogPath(): string {
+        return this.uv4LogFile.path;
+    }
+
+    getBuildLogStamp(): { mtimeMs: number; size: number } | undefined {
+        return this.buildLogStamp();
     }
 
     hasMovedIncludePath(moves: readonly FileMove[]): boolean {
@@ -853,11 +914,13 @@ abstract class Target implements IView {
 
         // set defines
         this.defines.clear();
+        this.userDefines.clear();
 
         // add user macros
         defineListStr.split(/,|\s+/).forEach((define) => {
             if (define.trim() !== '') {
                 this.defines.add(define);
+                this.userDefines.add(define);
             }
         });
 
@@ -1346,6 +1409,7 @@ abstract class Target implements IView {
 
     protected abstract getOutputFolder(target: any): string | undefined;
     protected abstract parseRefLines(target: any, lines: string[]): string[];
+    abstract getToolchainName(): string;
 
     protected abstract getBuildCommand(): string[];
     protected abstract getRebuildCommand(): string[];
@@ -1365,6 +1429,10 @@ class C51Target extends Target {
 
     protected parseRefLines(target: any, lines: string[]): string[] {
         return [];
+    }
+
+    getToolchainName(): string {
+        return 'Keil C51';
     }
 
     protected getOutputFolder(target: any): string | undefined {
@@ -1692,6 +1760,10 @@ class ArmTarget extends Target {
         }
     }
 
+    getToolchainName(): string {
+        return this.targetDOM?.['uAC6'] === '1' ? 'Keil MDK (Arm Compiler 6)' : 'Keil MDK (Arm Compiler 5)';
+    }
+
     private armclangPath(): string {
         return node_path.join(node_path.dirname(node_path.dirname(ResourceManager.getInstance().getArmUV4Path())),
             'ARM', 'ARMCLANG', 'bin', 'armclang.exe');
@@ -1832,11 +1904,13 @@ class ProjectExplorer implements vscode.TreeDataProvider<IView> {
     private readonly savedProjectsKey = 'KeilAssistant.SelectedProjects';
     private readonly discoveryPromptedKey = 'KeilAssistant.DiscoveryPrompted';
     private readonly autoAddMappingsKey = 'KeilAssistant.AutoAdd.DirectoryMappings';
+    private readonly pendingLauncherKey = 'KeilAssistant.PendingLauncherProject';
     private readonly context: vscode.ExtensionContext;
     private readonly pendingCreatedFiles = new Set<string>();
     private readonly queuedAutoAdds = new Set<QueuedAutoAdd>();
     private readonly discoveredProjects = new Set<string>();
     private readonly openingProjects = new Map<string, Promise<KeilProject>>();
+    private readonly handlingLaunchers = new Set<string>();
     private externalBatch?: ImportScan;
     private readonly pendingScans = new Set<ImportScan>();
     private readonly renamingSources = new Set<string>();
@@ -1850,9 +1924,11 @@ class ProjectExplorer implements vscode.TreeDataProvider<IView> {
 
     private prjList: Map<string, KeilProject>;
     private currentActiveProject: KeilProject | undefined;
+    private readonly onDownloadToolChanged?: () => void;
 
-    constructor(context: vscode.ExtensionContext) {
+    constructor(context: vscode.ExtensionContext, onDownloadToolChanged?: () => void) {
         this.context = context;
+        this.onDownloadToolChanged = onDownloadToolChanged;
         this.prjList = new Map();
         this.viewEvent = new vscode.EventEmitter();
         this.onDidChangeTreeData = this.viewEvent.event;
@@ -2419,6 +2495,23 @@ class ProjectExplorer implements vscode.TreeDataProvider<IView> {
             return excludeList.includes(node_path.basename(path).toLowerCase()) || excludeList.includes(relative);
         };
         const saved = this.context.workspaceState.get<string[]>(this.savedProjectsKey, []);
+        const pending = this.context.globalState?.get<{ folderPath: string; projectPath: string; timestamp: number }>(
+            this.pendingLauncherKey);
+        let launchedFromPending = false;
+        if (pending && Date.now() - pending.timestamp < 60000 &&
+            folders.some((folder) => normalizedFileKey(folder.uri.fsPath) === normalizedFileKey(pending.folderPath))) {
+            await this.context.globalState?.update(this.pendingLauncherKey, undefined);
+            if (/\.uvprojx?$/i.test(pending.projectPath) && new File(pending.projectPath).IsFile()) {
+                try {
+                    const project = await this.openProject(pending.projectPath);
+                    await this.rememberProject(pending.projectPath);
+                    this.setCurrentProject(project);
+                    launchedFromPending = true;
+                } catch (error) {
+                    vscode.window.showErrorMessage(`打开 Keil 工程失败：${pending.projectPath}。${(<Error>error).message}`);
+                }
+            }
+        }
         const resolveLocation = (location: string, folder = folders[0]) =>
             node_path.resolve(folder?.uri.fsPath || process.cwd(), expandProjectLocation(location, folders, folder));
         const locations = settings.getProjectFileLocationList().concat(saved).map((location) => resolveLocation(location));
@@ -2453,7 +2546,8 @@ class ProjectExplorer implements vscode.TreeDataProvider<IView> {
             .filter((path) => !isExcluded(path) && !this.prjList.has(getMD5(key(path))))
             .filter((path) => new File(path).IsFile());
 
-        const restoringSelection = saved.length > 0 || this.context.workspaceState.get<boolean>(this.discoveryPromptedKey, false);
+        const restoringSelection = launchedFromPending || saved.length > 0 ||
+            this.context.workspaceState.get<boolean>(this.discoveryPromptedKey, false);
         if (!forcePrompt && restoringSelection) { return; }
         if (nested.length === 1 && !this.prjList.size && !forcePrompt) {
             try {
@@ -2525,6 +2619,7 @@ class ProjectExplorer implements vscode.TreeDataProvider<IView> {
         });
         try { await project.load(); }
         catch (error) { project.close(); throw error; }
+        this.autoCreateLauncherForProject(file.path, project);
         project.on('dataChanged', () => this.updateView());
         this.prjList.set(project.prjID, project);
         if (!this.currentActiveProject) {
@@ -2533,6 +2628,123 @@ class ProjectExplorer implements vscode.TreeDataProvider<IView> {
         }
         this.updateView();
         return project;
+    }
+
+    private autoCreateLauncherForProject(uvprojPath: string, project: KeilProject) {
+        const autoCreate = vscode.workspace.getConfiguration('KeilAssistant', vscode.Uri.file(uvprojPath))
+            .get<boolean>('Project.AutoCreateLauncher', true);
+        if (!autoCreate) { return; }
+        const folders = (vscode.workspace.workspaceFolders || []).map((folder) => folder.uri.fsPath);
+        const workspaceRoot = resolveWorkspaceRootForProject(uvprojPath, folders);
+        try {
+            ensureKeilLauncherFile(uvprojPath, workspaceRoot, { forceUpdateFolder: false });
+        } catch (error) {
+            project.logger.log(`[Warn] Could not create Keil launcher file: ${(<Error>error).message}`);
+        }
+    }
+
+    async createLauncherCommand(view?: IView) {
+        const project = await this.chooseProject(view);
+        if (!project) { return; }
+        const folders = (vscode.workspace.workspaceFolders || []).map((folder) => folder.uri.fsPath);
+        const workspaceRoot = resolveWorkspaceRootForProject(project.uvprjFile.path, folders);
+        try {
+            const result = ensureKeilLauncherFile(project.uvprjFile.path, workspaceRoot, { forceUpdateFolder: true });
+            void syncWindowsLauncherAssociation({
+                extensionPath: this.context.extensionPath,
+                globalStoragePath: this.context.globalStoragePath,
+                appRoot: vscode.env?.appRoot,
+                execPath: process.execPath
+            }).catch((error) => project.logger.log(`[Warn] Could not sync Windows launcher association: ${(<Error>error).message}`));
+            const action = await vscode.window.showInformationMessage(
+                `已生成 VS Code 工程入口文件：${result.launcherPath}（双击即可用 VS Code 打开完整项目）`,
+                '在文件夹中显示'
+            );
+            if (action === '在文件夹中显示') {
+                await vscode.commands.executeCommand('revealFileInOS', vscode.Uri.file(result.launcherPath));
+            }
+        } catch (error) {
+            vscode.window.showErrorMessage(`生成 VS Code 工程入口文件失败：${(<Error>error).message}`);
+        }
+    }
+
+    async openFromLauncherFile(launcherPath: string) {
+        const parsed = readKeilLauncherFile(launcherPath);
+        if (!parsed) {
+            throw new Error(`无效的 Keil VS Code 工程入口文件：${launcherPath}`);
+        }
+        if (!fs.existsSync(parsed.folderPath) || !fs.statSync(parsed.folderPath).isDirectory()) {
+            throw new Error(`找不到工程根目录：${parsed.folderPath}`);
+        }
+        const folders = vscode.workspace.workspaceFolders || [];
+        if (folders.length === 0) {
+            await this.openLauncherWorkspace(parsed.folderPath, parsed.projectPath, false);
+            return;
+        }
+        const project = await this.openProject(parsed.projectPath);
+        await this.rememberProject(parsed.projectPath);
+        this.setCurrentProject(project);
+    }
+
+    async handleOpenedLauncherDocument(document: vscode.TextDocument, initialLoad: Promise<void>) {
+        if (document.uri.scheme !== 'file' || !isKeilLauncherFile(document.uri.fsPath)) { return; }
+        const docKey = normalizedFileKey(document.uri.fsPath);
+        if (this.handlingLaunchers.has(docKey)) { return; }
+        const activeDocument = vscode.window.activeTextEditor?.document;
+        if (!activeDocument || activeDocument.uri.scheme !== 'file' ||
+            normalizedFileKey(activeDocument.uri.fsPath) !== docKey) {
+            return;
+        }
+
+        const parsed = parseKeilLauncherText(document.getText(), document.uri.fsPath) ||
+            readKeilLauncherFile(document.uri.fsPath);
+        if (!parsed) {
+            vscode.window.showErrorMessage(`无法解析 Keil VS Code 工程入口文件：${document.uri.fsPath}`);
+            return;
+        }
+        if (!fs.existsSync(parsed.folderPath) || !fs.statSync(parsed.folderPath).isDirectory()) {
+            vscode.window.showErrorMessage(`找不到工程根目录：${parsed.folderPath}`);
+            return;
+        }
+
+        const folders = vscode.workspace.workspaceFolders || [];
+        const inCurrentWorkspace = folders.some((folder) => isPathAtOrUnder(parsed.projectPath, folder.uri.fsPath) &&
+            isPathAtOrUnder(parsed.folderPath, folder.uri.fsPath));
+        if (inCurrentWorkspace) {
+            await initialLoad;
+            if (/\.uvprojx?$/i.test(parsed.projectPath) && fs.existsSync(parsed.projectPath)) {
+                try {
+                    const project = await this.openProject(parsed.projectPath);
+                    await this.rememberProject(parsed.projectPath);
+                    this.setCurrentProject(project);
+                } catch (error) {
+                    vscode.window.showErrorMessage(`打开 Keil 工程失败：${(<Error>error).message}`);
+                }
+            }
+            return;
+        }
+
+        this.handlingLaunchers.add(docKey);
+        try {
+            if (vscode.window.activeTextEditor?.document.uri.scheme === 'file' &&
+                normalizedFileKey(vscode.window.activeTextEditor.document.uri.fsPath) === docKey) {
+                await vscode.commands.executeCommand('workbench.action.closeActiveEditor');
+            }
+            await this.openLauncherWorkspace(parsed.folderPath, parsed.projectPath, folders.length > 0);
+        } finally {
+            setTimeout(() => this.handlingLaunchers.delete(docKey), 1500);
+        }
+    }
+
+    private async openLauncherWorkspace(folderPath: string, projectPath: string, openInNewWindow: boolean) {
+        if (this.context.globalState) {
+            await this.context.globalState.update(this.pendingLauncherKey, {
+                folderPath,
+                projectPath,
+                timestamp: Date.now()
+            });
+        }
+        await vscode.commands.executeCommand('vscode.openFolder', vscode.Uri.file(folderPath), openInNewWindow);
     }
 
     private findWorkspaceProjects() {
@@ -3192,6 +3404,309 @@ class ProjectExplorer implements vscode.TreeDataProvider<IView> {
     getLiveTarget(previous: Target): Target | undefined {
         const project = this.prjList.get(previous.prjID);
         return project === previous.project ? project.getTargetByName(previous.targetName) : undefined;
+    }
+
+    private static sameLogStamp(
+        before?: { mtimeMs: number; size: number },
+        after?: { mtimeMs: number; size: number }
+    ): boolean {
+        if (!after) { return true; }
+        return !!before && before.mtimeMs === after.mtimeMs && before.size === after.size;
+    }
+
+    private async getTargetDownloadInfo(
+        project: KeilProject,
+        target: Target,
+        usbDevices?: WindowsUsbDevice[]
+    ): Promise<KeilToolDownloadInfo | undefined> {
+        if (!(target instanceof ArmTarget) || !/\.uvprojx$/i.test(project.uvprjFile.path)) {
+            return undefined;
+        }
+        try {
+            const config = await readKeilDownloadConfiguration(project.uvprjFile.path, target.targetName);
+            const autoDetect = useAutoProbe(
+                this.context.workspaceState.get<boolean>(probeModeKey(project.uvprjFile.path, target.targetName)),
+                config.mode,
+                config.driver
+            );
+            const driverLabel = config.driver
+                ? debugDriverLabel(config.driver)
+                : (config.mode === 'external' ? '外部下载工具' : '未配置');
+            const probe = config.driver
+                ? getProbeConnection(config.driver, usbDevices)
+                : { text: '未配置', detail: 'Target 尚未配置 Keil 调试驱动。' };
+            return {
+                mode: config.mode,
+                driver: config.driver,
+                driverLabel,
+                autoDetect,
+                usbStatus: probe.text,
+                usbDetail: probe.detail
+            };
+        } catch (error) {
+            return undefined;
+        }
+    }
+
+    private missingToolchainMessage(target: Target): string | undefined {
+        const resManager = ResourceManager.getInstance();
+        const builderPath = resManager.getBuilderExe();
+        if (!new File(builderPath).IsFile()) {
+            return `找不到 Keil Assistant 编译工具：${builderPath}`;
+        }
+        const uv4Path = target instanceof C51Target ? resManager.getC51UV4Path() : resManager.getArmUV4Path();
+        if (!uv4Path || !new File(uv4Path).IsFile()) {
+            return '找不到 Keil UV4.exe。请在 VS Code 设置中配置 KeilAssistant.MDK.Uv4Path 或 KeilAssistant.C51.Uv4Path。';
+        }
+        return undefined;
+    }
+
+    createLanguageModelHost(getInitialLoad: () => Promise<void>): KeilLanguageModelHost {
+        return {
+            waitForReady: () => getInitialLoad(),
+            getProjectsInfo: async (projectQuery?: string, includeFiles: boolean = true): Promise<KeilToolProjectInfo[]> => {
+                const allProjects = Array.from(this.prjList.values());
+                const selectedProjects = projectQuery?.trim()
+                    ? [matchKeilProject(allProjects, this.currentActiveProject, projectQuery)]
+                    : allProjects;
+                if (!selectedProjects.length) { return []; }
+                const hasUvprojx = selectedProjects.some((project) =>
+                    /\.uvprojx$/i.test(project.uvprjFile.path) &&
+                    project.getTargets().some((target) => target instanceof ArmTarget)
+                );
+                const usbDevices = hasUvprojx ? await queryWindowsUsbDevices().catch(() => undefined) : undefined;
+                const result: KeilToolProjectInfo[] = [];
+                for (const project of selectedProjects) {
+                    const activeTarget = project.getActiveTarget();
+                    const targets: KeilToolTargetInfo[] = [];
+                    for (const target of project.getTargets()) {
+                        const downloadTool = await this.getTargetDownloadInfo(project, target, usbDevices);
+                        const targetInfo: KeilToolTargetInfo = {
+                            name: target.targetName,
+                            isActiveTarget: target === activeTarget,
+                            toolchain: target.getToolchainName(),
+                            device: target.getDeviceName(),
+                            outputDirectory: target.getOutputDirectory(),
+                            includePaths: target.getIncludePaths(),
+                            defines: target.getUserDefines(),
+                            downloadTool
+                        };
+                        if (includeFiles) {
+                            targetInfo.groups = target.getFileGroups().map((group) => ({
+                                name: group.label,
+                                excludedFromBuild: group.excludedFromBuild,
+                                files: group.sources.map((source) => ({
+                                    path: source.file.path,
+                                    includedInBuild: source.enable
+                                }))
+                            }));
+                        }
+                        targets.push(targetInfo);
+                    }
+                    result.push({
+                        name: project.label,
+                        projectPath: project.uvprjFile.path,
+                        launcherPath: getExistingLauncherPath(project.uvprjFile.path),
+                        isActiveProject: project === this.currentActiveProject,
+                        activeTargetName: activeTarget?.targetName,
+                        buildLogPath: node_path.join(project.vscodeDir.path, 'uv4.log'),
+                        targets
+                    });
+                }
+                return result;
+            },
+            resolveProjectTarget: async (projectQuery?: string, targetQuery?: string) => {
+                const project = matchKeilProject(Array.from(this.prjList.values()), this.currentActiveProject, projectQuery);
+                const target = matchKeilTarget(project.getTargets(), project.getActiveTarget(), project.label, targetQuery);
+                const hasUvprojx = target instanceof ArmTarget && /\.uvprojx$/i.test(project.uvprjFile.path);
+                const usbDevices = hasUvprojx ? await queryWindowsUsbDevices().catch(() => undefined) : undefined;
+                const downloadTool = await this.getTargetDownloadInfo(project, target, usbDevices);
+                return {
+                    projectName: project.label,
+                    projectPath: project.uvprjFile.path,
+                    targetName: target.targetName,
+                    buildLogPath: target.getBuildLogPath(),
+                    downloadTool
+                };
+            },
+            buildTarget: async (projectQuery, targetQuery, rebuild): Promise<KeilBuildRunResult> => {
+                const project = matchKeilProject(Array.from(this.prjList.values()), this.currentActiveProject, projectQuery);
+                const target = matchKeilTarget(project.getTargets(), project.getActiveTarget(), project.label, targetQuery);
+                const mode = rebuild ? 'rebuild' : 'build';
+                const logPath = target.getBuildLogPath();
+                if (target.hasRunningTask()) {
+                    return {
+                        success: false, mode, projectName: project.label, projectPath: project.uvprjFile.path,
+                        targetName: target.targetName, logPath, logUpdated: false,
+                        errorMessage: `Keil 工程 ${project.label} 正在执行任务，请等待完成后重试。`
+                    };
+                }
+                if (!await this.saveBuildInputs(target, rebuild ? '重新编译' : '编译')) {
+                    return {
+                        success: false, mode, projectName: project.label, projectPath: project.uvprjFile.path,
+                        targetName: target.targetName, logPath, logUpdated: false,
+                        errorMessage: '保存待编译文件或自动导入新增源文件未完成，已取消编译。'
+                    };
+                }
+                const live = this.getLiveTarget(target);
+                if (!live) {
+                    return {
+                        success: false, mode, projectName: project.label, projectPath: project.uvprjFile.path,
+                        targetName: target.targetName, logPath, logUpdated: false,
+                        errorMessage: '所选 Keil 工程或编译目标已关闭。'
+                    };
+                }
+                const beforeStamp = live.getBuildLogStamp();
+                const success = rebuild ? await live.rebuild() : await live.build();
+                const logUpdated = !ProjectExplorer.sameLogStamp(beforeStamp, live.getBuildLogStamp());
+                return {
+                    success,
+                    mode,
+                    projectName: project.label,
+                    projectPath: project.uvprjFile.path,
+                    targetName: live.targetName,
+                    logPath,
+                    logUpdated,
+                    errorMessage: success || logUpdated ? undefined : this.missingToolchainMessage(live)
+                };
+            },
+            downloadTarget: async (projectQuery, targetQuery, options): Promise<KeilDownloadRunResult> => {
+                const project = matchKeilProject(Array.from(this.prjList.values()), this.currentActiveProject, projectQuery);
+                const target = matchKeilTarget(project.getTargets(), project.getActiveTarget(), project.label, targetQuery);
+                const logPath = target.getBuildLogPath();
+                if (target.hasRunningTask()) {
+                    return {
+                        success: false, projectName: project.label, projectPath: project.uvprjFile.path,
+                        targetName: target.targetName, logPath, logUpdated: false,
+                        errorMessage: `Keil 工程 ${project.label} 正在执行任务，请等待完成后重试。`
+                    };
+                }
+                let buildSucceeded: boolean | undefined;
+                let buildLogUpdated = false;
+                if (options?.buildBeforeDownload || options?.rebuildBeforeDownload) {
+                    const rebuild = !!options.rebuildBeforeDownload;
+                    if (!await this.saveBuildInputs(target, rebuild ? '重新编译和下载' : '编译和下载')) {
+                        return {
+                            success: false, projectName: project.label, projectPath: project.uvprjFile.path,
+                            targetName: target.targetName, logPath, logUpdated: false, buildSucceeded: false,
+                            errorMessage: '保存文件或自动导入新增源文件未完成，已取消编译和下载。'
+                        };
+                    }
+                    const compilingTarget = this.getLiveTarget(target);
+                    if (!compilingTarget) {
+                        return {
+                            success: false, projectName: project.label, projectPath: project.uvprjFile.path,
+                            targetName: target.targetName, logPath, logUpdated: false, buildSucceeded: false,
+                            errorMessage: 'Keil 工程或编译目标已关闭。'
+                        };
+                    }
+                    const beforeBuild = compilingTarget.getBuildLogStamp();
+                    buildSucceeded = rebuild ? await compilingTarget.rebuild() : await compilingTarget.build();
+                    buildLogUpdated = !ProjectExplorer.sameLogStamp(beforeBuild, compilingTarget.getBuildLogStamp());
+                    if (!buildSucceeded) {
+                        return {
+                            success: false, projectName: project.label, projectPath: project.uvprjFile.path,
+                            targetName: compilingTarget.targetName, logPath, logUpdated: buildLogUpdated,
+                            buildSucceeded: false,
+                            errorMessage: buildLogUpdated
+                                ? '编译未成功，已取消下载。'
+                                : (this.missingToolchainMessage(compilingTarget) || '编译未成功，已取消下载。')
+                        };
+                    }
+                }
+                const live = this.getLiveTarget(target);
+                const ready = live ? await this.prepareDownload(live) : undefined;
+                if (!ready) {
+                    return {
+                        success: false, projectName: project.label, projectPath: project.uvprjFile.path,
+                        targetName: target.targetName, logPath, logUpdated: buildLogUpdated, buildSucceeded,
+                        errorMessage: '下载前准备或自动识别下载工具失败，已取消下载。'
+                    };
+                }
+                const beforeDownload = ready.getBuildLogStamp();
+                const success = await ready.download();
+                const logUpdated = !ProjectExplorer.sameLogStamp(beforeDownload, ready.getBuildLogStamp()) || buildLogUpdated;
+                const downloadInfo = await this.getTargetDownloadInfo(project, ready);
+                return {
+                    success,
+                    projectName: project.label,
+                    projectPath: project.uvprjFile.path,
+                    targetName: ready.targetName,
+                    logPath,
+                    logUpdated,
+                    buildSucceeded,
+                    driverLabel: downloadInfo?.driverLabel,
+                    errorMessage: success || logUpdated ? undefined : this.missingToolchainMessage(ready)
+                };
+            },
+            selectTargetAndTool: async (projectQuery?: string, targetQuery?: string, downloadTool?: string): Promise<KeilSelectTargetResult> => {
+                const project = matchKeilProject(Array.from(this.prjList.values()), this.currentActiveProject, projectQuery);
+                const target = matchKeilTarget(project.getTargets(), project.getActiveTarget(), project.label, targetQuery);
+                this.setCurrentProject(project, target.targetName);
+                if (downloadTool?.trim()) {
+                    if (!(target instanceof ArmTarget) || !/\.uvprojx$/i.test(project.uvprjFile.path)) {
+                        throw new Error('切换下载工具仅适用于 Keil MDK 的 .uvprojx 工程。');
+                    }
+                    if (target.hasRunningTask()) {
+                        throw new Error('请在当前 Keil 任务结束后再切换下载工具。');
+                    }
+                    const request = downloadTool.trim();
+                    const key = probeModeKey(project.uvprjFile.path, target.targetName);
+                    if (/^(?:auto|自动|自动识别)$/i.test(request)) {
+                        await this.serializeProjectEdit(project, async () => {
+                            await this.context.workspaceState.update(key, true);
+                        });
+                        await this.syncProbe(target);
+                    } else {
+                        const config = await readKeilDownloadConfiguration(project.uvprjFile.path, target.targetName);
+                        const uv4 = ResourceManager.getInstance().getArmUV4Path();
+                        const drivers = await getInstalledDebugDrivers(uv4, config.cpuDll);
+                        const lower = request.toLowerCase();
+                        const matched = drivers.filter((driver) =>
+                            driver.label.toLowerCase() === lower ||
+                            driverKey(driver.dll) === driverKey(request) ||
+                            driver.label.toLowerCase().includes(lower) ||
+                            driver.dll.toLowerCase().includes(lower)
+                        );
+                        if (!matched.length) {
+                            throw new Error(`找不到匹配的下载器 "${request}"。可用驱动：${drivers.map((item) => item.label).join(', ')}`);
+                        }
+                        const exact = matched.find((driver) =>
+                            driver.label.toLowerCase() === lower || driverKey(driver.dll) === driverKey(request)
+                        );
+                        const chosen = exact || (matched.length === 1 ? matched[0] : undefined);
+                        if (!chosen) {
+                            throw new Error(`匹配到多个下载器 "${request}"：${matched.map((item) => item.label).join(', ')}`);
+                        }
+                        await this.serializeProjectEdit(project, async () => {
+                            const live = project.getTargetByName(target.targetName);
+                            if (this.prjList.get(project.prjID) !== project || !live) {
+                                throw new Error('所选 Keil Target 已关闭。');
+                            }
+                            if (live.hasRunningTask()) {
+                                throw new Error('请在当前 Keil 任务结束后切换下载工具。');
+                            }
+                            if (!await vscode.workspace.saveAll()) {
+                                throw new Error('保存文件未完成，已取消切换下载工具。');
+                            }
+                            await setKeilDownloadDriver(project.uvprjFile.path, target.targetName, chosen.dll,
+                                (device) => generateKeilDefaultOptions(uv4, device));
+                            await this.context.workspaceState.update(key, false);
+                        });
+                    }
+                    this.onDownloadToolChanged?.();
+                }
+                const usbDevices = target instanceof ArmTarget && /\.uvprojx$/i.test(project.uvprjFile.path)
+                    ? await queryWindowsUsbDevices().catch(() => undefined)
+                    : undefined;
+                return {
+                    projectName: project.label,
+                    projectPath: project.uvprjFile.path,
+                    targetName: target.targetName,
+                    downloadTool: await this.getTargetDownloadInfo(project, target, usbDevices)
+                };
+            }
+        };
     }
 
     updateView() {

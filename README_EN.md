@@ -2,6 +2,20 @@
 
 This repository is maintained by [Goal / qqzxc276869-bot](https://github.com/qqzxc276869-bot) and builds on the [original Keil Assistant](https://github.com/github0null/keil-assistant). It improves nested-project discovery, VS Code builds, and project-file management. The original was developed by cl under the [MIT License](./LICENSE); this repository retains its copyright and license notice. This optimized build is separate from the original author's VS Code Marketplace release.
 
+## New in 1.7.37
+
+Added VS Code Copilot Language Model Tools integration (on VS Code `1.95+` with GitHub Copilot):
+
+- `#keilProjectInfo` (`keil_get_project_info`): Inspect loaded Keil projects, targets, device/toolchain, include paths, defines, source groups/files, and probe status.
+- `#keilBuild` (`keil_build`): Build or rebuild a Keil target and return structured compiler diagnostics and build log output.
+- `#keilDownload` (`keil_download`): Flash firmware to the connected device (optionally building first), prompting for confirmation before flashing.
+- `#keilBuildLog` (`keil_get_build_log`): Read the latest `uv4.log` and parsed diagnostics without starting a build.
+- `#keilSelectTarget` (`keil_select_target`): Switch the active project, target, or download driver.
+
+## New in 1.7.36
+
+Opening a Keil project automatically creates a sibling `.keilvscode` launcher file next to `.uvproj` / `.uvprojx` (or generate it manually via **生成 VS Code 工程入口文件** in the project context menu or Command Palette) and registers its Windows file association and icon. Double-clicking the `.keilvscode` file opens the full project workspace directly in VS Code without dragging folders, while keeping `.uvprojx` associated with Keil uVision.
+
 ## New in 1.7.35
 
 On Windows, Keil MDK `.uvprojx` projects can automatically use a connected ST-Link, J-Link or CMSIS-DAP probe. Click the plug icon to pin a driver per target or return to automatic detection. The picker screenshot below shows version 1.7.33.
@@ -12,7 +26,7 @@ The original workflow required creating groups and adding files in Keil, then sa
 
 | Area | Improvements |
 | --- | --- |
-| Project discovery | Recursively find nested `.uvproj` / `.uvprojx` files, choose among projects by path, remember manually opened projects, and keep the outer source workspace open. |
+| Project discovery | Recursively find nested `.uvproj` / `.uvprojx` files, choose among projects by path, remember manually opened projects, keep the outer source workspace open, and create sibling `.keilvscode` launcher files so projects open in VS Code on double-click. |
 | Builds | Show the active project and target in the status bar with build, rebuild, build-then-download, and rebuild-then-download actions. Save files before building, require a successful build before flashing, and prevent overlapping tasks. |
 | Project management | Create or remove Keil groups, add several existing files to a chosen target and group at once, automatically add newly created or Explorer-copied `.c` files by directory, remove project references without deleting disk files, and add sibling header directories to the chosen target's IncludePath. |
 | Editor configuration | Place C/C++ IntelliSense settings in the workspace containing the project while preserving JSONC comments and user configurations. |
@@ -113,6 +127,7 @@ The extension generates `.vscode/c_cpp_properties.json` in the workspace contain
 ## Other settings
 
 - `KeilAssistant.Project.AutoAddNewFiles`: Enabled by default. When a supported file is created in VS Code and saved for the first time, add it to the Keil project using its directory. Turn this off to use only the manual add commands.
+- `KeilAssistant.Project.AutoCreateLauncher`: Enabled by default. Automatically creates a sibling `.keilvscode` launcher file next to `.uvproj` / `.uvprojx` when opening a Keil project so double-clicking it opens the full workspace in VS Code. Disable it to generate launchers manually only.
 - `KeilAssistant.Project.ExcludeList`: Excludes projects from discovery by filename or workspace-relative path. The default is an empty list, `[]`.
 - `KeilAssistant.Project.FileLocationList`: Optional project paths for projects outside the workspace or in locations that discovery skips. Relative paths in folder settings start at that folder. Relative paths in workspace settings start at the first workspace folder.
 

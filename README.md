@@ -2,6 +2,20 @@
 
 此仓库由 [Goal / qqzxc276869-bot](https://github.com/qqzxc276869-bot) 维护，基于 [原版 Keil Assistant](https://github.com/github0null/keil-assistant) 开发，改进了深层 Keil 工程的发现、VS Code 编译和工程文件管理。原版由 cl 开发，以 [MIT 许可证](./LICENSE)发布；本仓库保留原版权声明和许可证。此优化版与原作者发布的 VS Code Marketplace 版本不同。
 
+## 1.7.37 支持 VS Code Copilot 编译、下载与查看工程信息
+
+插件向 VS Code Copilot 注册了 Language Model Tools（需要支持 Copilot Chat / Agent 工具的 VS Code，如 `1.95+`）：
+
+- `#keilProjectInfo`（`keil_get_project_info`）：查看当前已打开的 Keil 工程、Target、芯片型号、头文件搜索路径、宏定义、分组文件与下载器状态。
+- `#keilBuild`（`keil_build`）：触发增量编译或全量重新编译，自动保存修改并返回编译结果、解析后的报错/警告及日志末尾内容。
+- `#keilDownload`（`keil_download`）：下载固件到设备（可选先编译），执行前会弹出确认按钮，并返回擦除/写入/校验阶段与日志信息。
+- `#keilBuildLog`（`keil_get_build_log`）：只读查看最近一次 `uv4.log` 与编译诊断。
+- `#keilSelectTarget`（`keil_select_target`）：切换当前活动工程、Target 或下载工具。
+
+## 1.7.36 双击 `.keilvscode` 直接在 VS Code 打开完整项目
+
+打开或加载 Keil 工程时，插件会自动在 `.uvproj` / `.uvprojx` 同目录生成同名的 `.keilvscode` 入口文件（也可以在 Keil 工程树右键工程或命令面板运行 **生成 VS Code 工程入口文件** 手动生成），并在 Windows 下注册专用图标与打开方式。以后只需双击 `.keilvscode` 文件即可直接用 VS Code 打开完整的工程文件夹并加载对应 Keil 工程，无需再把整个文件夹拖进 VS Code，也不影响双击 `.uvprojx` 打开 Keil。
+
 ## 1.7.35 插上下载器就自动切换
 
 在 Windows 上打开 Keil MDK 的 `.uvprojx` 工程，接入 ST-Link、J-Link 或 CMSIS-DAP，插件会自动切换当前 Target 的驱动。无需点击下载，也不会自动烧录。状态栏会显示识别结果，例如 **自动 · CMSIS-DAP · USB 已连接**。点击插头图标可以为当前 Target 手动固定驱动，或切回 **自动识别**。
@@ -12,7 +26,7 @@
 
 | 方面 | 优化版的改动 |
 | --- | --- |
-| 工程发现 | 递归查找工作区内深层 `.uvproj` / `.uvprojx`；多工程可按路径选择，手动选择会被记住；加载时保留外层源码工作区。 |
+| 工程发现 | 递归查找工作区内深层 `.uvproj` / `.uvprojx`；多工程可按路径选择，手动选择会被记住；加载时保留外层源码工作区；自动/手动在 `.uvproj` / `.uvprojx` 同目录生成 `.keilvscode` 入口文件，Windows 下双击即可直接打开整个项目。 |
 | 编译体验 | 状态栏显示当前工程与目标，提供编译、重新编译、编译并下载、重新编译并下载入口；编译前保存文件，下载前确认编译成功；同一工程的任务不会重叠运行。 |
 | 工程管理 | 在 VS Code 中新建或删除 Keil 分组、一次添加多个已有文件、移除工程引用而保留磁盘文件；新建和从文件资源管理器拖入的 `.c` 文件可按目录自动加入工程，同目录头文件用于配置搜索路径。 |
 | 编辑器配置 | 将 C/C++ IntelliSense 配置写入工程所属的 VS Code 工作区，保留已有 JSONC 注释和用户配置。 |
@@ -121,6 +135,7 @@ Keil Assistant 在 VS Code 中显示 Keil C51/ARM 工程，并通过 Keil uVisio
 ## 其他设置
 
 - `KeilAssistant.Project.AutoAddNewFiles`：默认开启。VS Code 内新建并首次保存、或文件资源管理器向已打开工作区复制 `.c` 文件时，按目录自动加入 Keil 工程；可关闭该功能，继续使用手动添加命令。
+- `KeilAssistant.Project.AutoCreateLauncher`：默认开启。打开 Keil 工程时自动在 `.uvproj` / `.uvprojx` 同目录生成同名的 `.keilvscode` 入口文件，Windows 下双击可直接用 VS Code 打开完整项目；关闭后仍可通过右键菜单或命令面板的 **生成 VS Code 工程入口文件** 手动生成。
 - `KeilAssistant.Project.ExcludeList`：排除不需要发现的工程文件；可填写文件名或相对于工作区的路径，默认值为空列表 `[]`。
 - `KeilAssistant.Project.FileLocationList`：可选，填写要加载的工程文件路径，用于明确指定工作区外或不便扫描的工程。在某个文件夹的设置里填相对路径时，以该文件夹为基准。在工作区设置里填相对路径时，以第一个工作区文件夹为基准。
 

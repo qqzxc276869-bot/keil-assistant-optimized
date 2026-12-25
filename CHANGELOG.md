@@ -2,6 +2,17 @@
 
 记录 Keil Assistant 各版本的重要变化。
 
+## [v1.7.37] 支持 VS Code Copilot 编译、下载与查看工程信息
+
+- 注册 VS Code Language Model Tools（`keil_get_project_info`、`keil_build`、`keil_download`、`keil_get_build_log`、`keil_select_target`），支持在 GitHub Copilot Chat / Agent 模式中直接查看 Keil 工程结构、芯片型号与宏定义、触发编译并返回结构化报错、读取构建日志、切换目标及下载固件。
+- Copilot 调用下载工具（`keil_download`）前会弹出确认提示，防止未经确认直接烧录硬件。
+
+## [v1.7.36] 新增 `.keilvscode` 双击直开工程入口文件
+
+- 打开或加载 Keil 工程时，自动在 `.uvproj` / `.uvprojx` 同目录生成同名的 `.keilvscode` 入口文件（可通过 `KeilAssistant.Project.AutoCreateLauncher` 控制，默认开启）。
+- 在 Keil 工程树右键工程、视图标题栏菜单及命令面板新增 **生成 VS Code 工程入口文件** 命令，支持手动生成或更新并定位文件。
+- 使用 Keil 芯片图标作为 `.keilvscode` 文件图标，并在 Windows 下自动注册当前用户的 `.keilvscode` 文件关联；双击即可直接用 VS Code 打开完整项目文件夹并加载对应工程，不影响 `.uvprojx` 打开 Keil。
+
 ## [v1.7.35] 插入下载器后自动切换驱动
 
 - 打开 MDK 工程或插入 ST-Link、J-Link、CMSIS-DAP 等下载器后，插件自动切换当前 Target 的 Keil 驱动，无需点击下载，不会自动烧录。

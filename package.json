@@ -2,7 +2,7 @@
     "name": "keil-assistant-optimized-276869",
     "displayName": "Keil Assistant (优化版) · Goal",
     "description": "在 VS Code 中管理、编译和下载 Keil 工程。Windows 下插入 ST-Link、J-Link、CMSIS-DAP 等下载器即可自动切换驱动，也可按 Target 手动固定驱动。",
-    "version": "1.7.35",
+    "version": "1.7.37",
     "publisher": "qqzxc276869-bot",
     "author": {
         "name": "Goal",
@@ -27,6 +27,7 @@
     "activationEvents": [
         "onView:project",
         "onLanguage:a51",
+        "onLanguage:keil-vscode-launcher",
         "workspaceContains:**/*.uvproj",
         "workspaceContains:**/*.uvprojx",
         "workspaceContains:**/*.UVPROJ",
@@ -40,6 +41,7 @@
         "onCommand:project.addFileToGroup",
         "onCommand:project.removeFile",
         "onCommand:project.forgetAutoAddFolder",
+        "onCommand:project.createLauncher",
         "onCommand:project.switch",
         "onCommand:project.active",
         "onCommand:project.close",
@@ -95,6 +97,12 @@
                         "scope": "resource",
                         "markdownDescription": "自动将 VS Code 中新建并首次保存、或从 Windows 文件资源管理器单独或随目录拖入的 `.c` 文件加入 Keil 分组。头文件用于补充搜索路径。归属不明确时，选择一次后会记住。",
                         "default": true
+                    },
+                    "KeilAssistant.Project.AutoCreateLauncher": {
+                        "type": "boolean",
+                        "scope": "resource",
+                        "markdownDescription": "打开 Keil 工程时，自动在 `.uvproj` / `.uvprojx` 同目录生成同名的 `.keilvscode` 入口文件，Windows 下双击即可直接用 VS Code 打开完整项目。",
+                        "default": true
                     }
                 }
             }
@@ -143,6 +151,14 @@
             {
                 "command": "project.forgetAutoAddFolder",
                 "title": "清除自动添加的文件夹分组记录"
+            },
+            {
+                "command": "project.createLauncher",
+                "title": "生成 VS Code 工程入口文件",
+                "icon": {
+                    "light": "./res/icons/keil-launcher.png",
+                    "dark": "./res/icons/keil-launcher.png"
+                }
             },
             {
                 "command": "project.switch",
@@ -249,6 +265,11 @@
                     "when": "view == project"
                 },
                 {
+                    "command": "project.createLauncher",
+                    "group": "1_keil@2",
+                    "when": "view == project"
+                },
+                {
                     "command": "project.buildAndDownload",
                     "group": "navigation@3",
                     "when": "view == project"
@@ -264,6 +285,11 @@
                     "command": "project.selectDownloadTool",
                     "group": "1_keil@2",
                     "when": "view == project && (viewItem == Target || viewItem == Project)"
+                },
+                {
+                    "command": "project.createLauncher",
+                    "group": "1_keil@3",
+                    "when": "viewItem == Project"
                 },
                 {
                     "command": "project.createGroup",
@@ -366,6 +392,21 @@
                     "**/*.A51"
                 ],
                 "configuration": "./syntaxes/a51.language-configuration.json"
+            },
+            {
+                "id": "keil-vscode-launcher",
+                "aliases": [
+                    "Keil VS Code 工程入口",
+                    "Keil VS Code Launcher"
+                ],
+                "extensions": [
+                    ".keilvscode",
+                    ".KEILVSCODE"
+                ],
+                "icon": {
+                    "light": "./res/icons/keil-launcher.png",
+                    "dark": "./res/icons/keil-launcher.png"
+                }
             }
         ],
         "grammars": [
@@ -431,6 +472,159 @@
                     }
                 ]
             }
+        ],
+        "languageModelTools": [
+            {
+                "name": "keil_get_project_info",
+                "displayName": "查看 Keil 工程信息",
+                "toolReferenceName": "keilProjectInfo",
+                "canBeReferencedInPrompt": true,
+                "icon": "$(info)",
+                "userDescription": "查看当前已加载的 Keil 工程结构、Target、芯片型号、头文件搜索路径、宏定义与下载工具状态。",
+                "modelDescription": "Inspect loaded Keil uVision (.uvproj / .uvprojx) projects in VS Code. Returns project names, file paths, targets, active target, device/toolchain, include paths, user defines, download probe configuration/USB status, and optionally source groups and files. Use this before building or downloading when you need project structure or target names.",
+                "tags": [
+                    "keil",
+                    "embedded",
+                    "project"
+                ],
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "project": {
+                            "type": "string",
+                            "description": "Optional Keil project name or path (defaults to all loaded projects)."
+                        },
+                        "includeFiles": {
+                            "type": "boolean",
+                            "description": "Whether to include source groups and file paths (defaults to true)."
+                        }
+                    }
+                }
+            },
+            {
+                "name": "keil_build",
+                "displayName": "编译 Keil 工程",
+                "toolReferenceName": "keilBuild",
+                "canBeReferencedInPrompt": true,
+                "icon": "$(tools)",
+                "userDescription": "编译或重新编译指定的 Keil 工程与 Target，并返回编译结果、报错诊断和输出日志。",
+                "modelDescription": "Build or rebuild a loaded Keil project target using Keil UV4.exe. Automatically saves dirty files before building and returns build success, error/warning counts, parsed diagnostics (file, line, column, severity, code, message), and the build log tail.",
+                "tags": [
+                    "keil",
+                    "build",
+                    "compile"
+                ],
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "project": {
+                            "type": "string",
+                            "description": "Optional Keil project name or path (defaults to the active Keil project)."
+                        },
+                        "target": {
+                            "type": "string",
+                            "description": "Optional Keil target name (defaults to the active target of the project)."
+                        },
+                        "rebuild": {
+                            "type": "boolean",
+                            "description": "Set to true for a full rebuild (-r); defaults to false for incremental build (-b)."
+                        }
+                    }
+                }
+            },
+            {
+                "name": "keil_download",
+                "displayName": "下载固件到设备",
+                "toolReferenceName": "keilDownload",
+                "canBeReferencedInPrompt": true,
+                "icon": "$(arrow-down)",
+                "userDescription": "通过 Keil 下载固件到单片机设备（可选先编译），并返回烧录阶段结果与日志。",
+                "modelDescription": "Flash/download firmware to the connected target device using Keil UV4.exe (-f). Automatically checks/syncs the selected USB probe (ST-Link, J-Link, CMSIS-DAP) if auto-detection is enabled. Can optionally build or rebuild before flashing and stops without flashing if the build fails.",
+                "tags": [
+                    "keil",
+                    "flash",
+                    "download"
+                ],
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "project": {
+                            "type": "string",
+                            "description": "Optional Keil project name or path (defaults to the active Keil project)."
+                        },
+                        "target": {
+                            "type": "string",
+                            "description": "Optional Keil target name (defaults to the active target)."
+                        },
+                        "buildBeforeDownload": {
+                            "type": "boolean",
+                            "description": "Set to true to run an incremental build before downloading."
+                        },
+                        "rebuildBeforeDownload": {
+                            "type": "boolean",
+                            "description": "Set to true to run a full rebuild before downloading."
+                        }
+                    }
+                }
+            },
+            {
+                "name": "keil_get_build_log",
+                "displayName": "查看 Keil 构建日志",
+                "toolReferenceName": "keilBuildLog",
+                "canBeReferencedInPrompt": true,
+                "icon": "$(output)",
+                "userDescription": "读取最近一次 Keil 编译或下载的 uv4.log 输出及解析出的错误和警告。",
+                "modelDescription": "Read the latest Keil uv4.log build/download output and parsed compiler diagnostics for a loaded project without starting a new build.",
+                "tags": [
+                    "keil",
+                    "logs",
+                    "diagnostics"
+                ],
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "project": {
+                            "type": "string",
+                            "description": "Optional Keil project name or path (defaults to the active Keil project)."
+                        },
+                        "maxChars": {
+                            "type": "number",
+                            "description": "Maximum number of characters from the end of the log (defaults to 12000)."
+                        }
+                    }
+                }
+            },
+            {
+                "name": "keil_select_target",
+                "displayName": "切换 Keil 编译目标或下载器",
+                "toolReferenceName": "keilSelectTarget",
+                "canBeReferencedInPrompt": true,
+                "icon": "$(arrow-swap)",
+                "userDescription": "切换当前活动 Keil 工程、编译目标（Target），或切换/固定目标下载工具。",
+                "modelDescription": "Switch the active Keil project and/or target, and optionally configure the download tool ('auto' for automatic USB probe detection, or a driver name/DLL such as 'ST-Link', 'J-Link', 'CMSIS-DAP').",
+                "tags": [
+                    "keil",
+                    "target",
+                    "probe"
+                ],
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "project": {
+                            "type": "string",
+                            "description": "Optional Keil project name or path."
+                        },
+                        "target": {
+                            "type": "string",
+                            "description": "Optional Keil target name to activate."
+                        },
+                        "downloadTool": {
+                            "type": "string",
+                            "description": "Optional download driver name (e.g. 'ST-Link', 'J-Link', 'CMSIS-DAP') or 'auto' to re-enable automatic USB detection."
+                        }
+                    }
+                }
+            }
         ]
     },
     "scripts": {
@@ -438,7 +632,7 @@
         "build": "node scripts/build.js",
         "check": "node scripts/check.js",
         "pretest": "npm run build",
-        "test": "node scripts/smoke.js && node scripts/test_cpp_config.js && node scripts/test_header_path_resolver.js && node scripts/test_download_tools.js"
+        "test": "node scripts/smoke.js && node scripts/test_cpp_config.js && node scripts/test_header_path_resolver.js && node scripts/test_download_tools.js && node scripts/test_workspace_launcher.js && node scripts/test_language_model_tools.js"
     },
     "devDependencies": {
         "@types/node": "^12.11.7",

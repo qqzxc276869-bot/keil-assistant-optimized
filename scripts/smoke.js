@@ -27,8 +27,11 @@ fs.writeFileSync(projectPath, `<?xml version="1.0" encoding="UTF-8"?>
 
 const commands = new Map();
 const state = new Map();
+const globalState = new Map();
 const events = [];
 const contextKeys = new Map();
+const openFolderCalls = [];
+let closedActiveEditorCount = 0;
 let mdkExePath = process.execPath;
 let provider;
 let latestTask;
@@ -39,6 +42,7 @@ let lastOpenDialogOptions;
 let quickPickSelection;
 let taskStartError;
 let autoAddEnabled = true;
+let autoCreateLauncherEnabled = true;
 let saveAllResult = true;
 const taskEndListeners = new Set();
 const taskProcessEndListeners = new Set();
@@ -47,8 +51,11 @@ const progressRuns = [];
 const createFileListeners = new Set();
 const externalCreateListeners = new Set();
 const saveDocumentListeners = new Set();
+const openDocumentListeners = new Set();
+const activeEditorChangeListeners = new Set();
 const renameFileListeners = new Set();
 const deleteFileListeners = new Set();
+const registeredLanguageTools = new Map();
 const outputLines = [];
 const diagnosticCollections = new Map();
 childProcess.spawn = (executable, args, options) => {
@@ -97,6 +104,8 @@ const vscode = {
         executeCommand: (name, key, value) => {
             events.push('command:' + name);
             if (name === 'setContext') { contextKeys.set(key, value); }
+            if (name === 'vscode.openFolder') { openFolderCalls.push({ uri: key, newWindow: !!value }); }
+            if (name === 'workbench.action.closeActiveEditor') { closedActiveEditorCount++; }
         }
     },
     workspace: {
@@ -107,6 +116,7 @@ const vscode = {
             if (name === 'MDK.Uv4Path') { return mdkExePath; }
             if (name === 'Project.ExcludeList' || name === 'Project.FileLocationList') { return []; }
             if (name === 'Project.AutoAddNewFiles') { return autoAddEnabled; }
+            if (name === 'Project.AutoCreateLauncher') { return autoCreateLauncherEnabled; }
             return undefined;
         } }),
         onDidCreateFiles: (listener) => {
@@ -124,6 +134,10 @@ const vscode = {
             saveDocumentListeners.add(listener);
             return { dispose: () => saveDocumentListeners.delete(listener) };
         },
+        onDidOpenTextDocument: (listener) => {
+            openDocumentListeners.add(listener);
+            return { dispose: () => openDocumentListeners.delete(listener) };
+        },
         onDidRenameFiles: (listener) => {
             renameFileListeners.add(listener);
             return { dispose: () => renameFileListeners.delete(listener) };
@@ -135,6 +149,11 @@ const vscode = {
         saveAll: async () => { events.push('save'); return saveAllResult; }
     },
     window: {
+        activeTextEditor: undefined,
+        onDidChangeActiveTextEditor: (listener) => {
+            activeEditorChangeListeners.add(listener);
+            return { dispose: () => activeEditorChangeListeners.delete(listener) };
+        },
         withProgress: (options, task) => {
             const run = { options, reports: [], active: true };
             progressRuns.push(run);
@@ -182,6 +201,21 @@ const vscode = {
         }
     },
     env: { shell: 'powershell.exe', clipboard: { writeText() {} } },
+    MarkdownString: class {
+        constructor(value) { this.value = value; }
+    },
+    LanguageModelTextPart: class {
+        constructor(value) { this.value = value; }
+    },
+    LanguageModelToolResult: class {
+        constructor(content) { this.content = content; }
+    },
+    lm: {
+        registerTool: (name, tool) => {
+            registeredLanguageTools.set(name, tool);
+            return { dispose() {} };
+        }
+    },
     Task: class {
         constructor(definition, _scope, name) { this.definition = definition; this.name = name; }
     },
@@ -273,6 +307,259 @@ async function groupForFile(fileName) {
         }
     }
     return undefined;
+}
+
+async function fireActiveEditorChanged(filePath) {
+    const text = fs.readFileSync(filePath, 'utf8');
+    const document = { uri: vscode.Uri.file(filePath), fileName: filePath, getText: () => text };
+    vscode.window.activeTextEditor = { document };
+    await Promise.all(Array.from(activeEditorChangeListeners, (listener) => listener(vscode.window.activeTextEditor)));
+}
+
+async function testLanguageModelTools(workspaceRoot) {
+    for (const toolName of ['keil_get_project_info', 'keil_build', 'keil_download', 'keil_get_build_log', 'keil_select_target']) {
+        assert.ok(registeredLanguageTools.has(toolName), `Copilot tool ${toolName} should be registered`);
+    }
+    const base = path.join(workspaceRoot, 'CopilotTools');
+    const install = path.join(base, 'Keil');
+    const uv4 = path.join(install, 'UV4', 'UV4.exe');
+    const stLinkDll = 'STLink\\ST-LINKIII-KEIL_SWO.dll';
+    const jLinkDll = 'Segger\\JL2CM3.dll';
+    for (const file of [uv4, path.join(install, 'ARM', ...stLinkDll.split('\\')),
+        path.join(install, 'ARM', ...jLinkDll.split('\\'))]) {
+        fs.mkdirSync(path.dirname(file), { recursive: true });
+        fs.writeFileSync(file, '');
+    }
+    fs.writeFileSync(path.join(install, 'TOOLS.INI'), [
+        '[ARM]', 'CPUDLL0=SARMCM3.DLL(TDRV0,TDRV1)',
+        'TDRV0=' + stLinkDll + '("ST-Link Debugger")', 'TDRV1=' + jLinkDll + '("J-LINK / J-TRACE Cortex")'
+    ].join('\r\n'));
+
+    const fixture = path.join(base, 'CopilotApp.uvprojx');
+    const options = path.join(base, 'CopilotApp.uvoptx');
+    const mainC = path.join(base, 'User', 'main.c');
+    fs.mkdirSync(path.dirname(mainC), { recursive: true });
+    fs.writeFileSync(mainC, 'int main(void) { return 0; }\n');
+    const targetNode = (name) => '<Target><TargetName>' + name + '</TargetName><TargetOption>' +
+        '<TargetCommonOption><Device>STM32F103C8</Device><OutputDirectory>Objects</OutputDirectory></TargetCommonOption>' +
+        '<DllOption><TargetDllName>SARMCM3.DLL</TargetDllName></DllOption>' +
+        '<TargetArmAds><Cads><VariousControls><IncludePath>User</IncludePath><Define>STM32F10X_MD,USE_STDPERIPH_DRIVER</Define></VariousControls></Cads></TargetArmAds>' +
+        '<Utilities><Flash1><UseTargetDll>1</UseTargetDll><UseExternalTool>0</UseExternalTool></Flash1>' +
+        '<bUseTDR>1</bUseTDR><Flash2>' + stLinkDll + '</Flash2></Utilities></TargetOption>' +
+        '<Groups><Group><GroupName>User</GroupName><Files><File><FileName>main.c</FileName><FileType>1</FileType><FilePath>User/main.c</FilePath></File></Files></Group></Groups></Target>';
+    fs.writeFileSync(fixture, '<Project><Targets>' + targetNode('Debug') + targetNode('Release') + '</Targets></Project>');
+    const optTarget = (name) => '<Target><TargetName>' + name + '</TargetName><TargetOption>' +
+        '<DebugOpt><pMon>' + stLinkDll + '</pMon></DebugOpt></TargetOption></Target>';
+    fs.writeFileSync(options, '<ProjectOpt>' + optTarget('Debug') + optTarget('Release') + '</ProjectOpt>');
+
+    const previousUv4 = mdkExePath;
+    const toolsModule = require(path.join(extensionRoot, 'dist', 'src', 'KeilDownloadTools'));
+    const enumerate = toolsModule.queryWindowsUsbDevices;
+    toolsModule.queryWindowsUsbDevices = async () => [{ id: 'USB\\VID_0483&PID_3748\\test', name: 'ST-Link', problem: 0 }];
+    mdkExePath = uv4;
+    let opened;
+    try {
+        opened = await provider.openProject(fixture);
+        await commands.get('project.active')(opened);
+
+        const infoTool = registeredLanguageTools.get('keil_get_project_info');
+        const infoRes = await infoTool.invoke({ input: { project: 'CopilotApp' } });
+        const infoPayload = JSON.parse(infoRes.content[0].value);
+        assert.strictEqual(infoPayload.loadedProjectCount, 1);
+        assert.strictEqual(infoPayload.projects[0].targets[0].device, 'STM32F103C8');
+        assert.deepStrictEqual(infoPayload.projects[0].targets[0].defines, ['STM32F10X_MD', 'USE_STDPERIPH_DRIVER']);
+        assert.strictEqual(infoPayload.projects[0].targets[0].groups[0].files[0].path, path.resolve(mainC));
+        assert.strictEqual(infoPayload.projects[0].targets[0].downloadTool.driverLabel, 'ST-Link');
+
+        const selectTool = registeredLanguageTools.get('keil_select_target');
+        const selectRes = await selectTool.invoke({ input: { project: 'CopilotApp', target: 'Release', downloadTool: 'J-Link' } });
+        const selectPayload = JSON.parse(selectRes.content[0].value);
+        assert.strictEqual(selectPayload.targetName, 'Release');
+        assert.strictEqual(selectPayload.downloadTool.driverLabel, 'J-Link');
+        assert.ok(fs.readFileSync(options, 'utf8').includes('<pMon>' + jLinkDll + '</pMon>'));
+
+        const buildTool = registeredLanguageTools.get('keil_build');
+        const logPath = path.join(base, '.vscode', 'uv4.log');
+        const beforeFailTasks = events.filter((value) => value === 'task').length;
+        const failBuildPromise = buildTool.invoke({ input: { project: 'CopilotApp', target: 'Release' } });
+        for (let i = 0; i < 40 && events.filter((value) => value === 'task').length === beforeFailTasks; i++) {
+            await new Promise((resolve) => setTimeout(resolve, 10));
+        }
+        fs.writeFileSync(logPath, 'User\\main.c(5): error:  #20: identifier "bad_sym" is undefined\n');
+        finishTask(latestTask, 1);
+        const failBuildPayload = JSON.parse((await failBuildPromise).content[0].value);
+        assert.strictEqual(failBuildPayload.success, false);
+        assert.strictEqual(failBuildPayload.errorCount, 1);
+        assert.strictEqual(failBuildPayload.diagnostics[0].file, path.resolve(mainC));
+
+        const downloadTool = registeredLanguageTools.get('keil_download');
+        const dlPrep = await downloadTool.prepareInvocation({ input: { project: 'CopilotApp', buildBeforeDownload: true } });
+        assert.ok(dlPrep.confirmationMessages && dlPrep.confirmationMessages.title.includes('确认'));
+        const beforeDlTasks = events.filter((value) => value === 'task').length;
+        const dlPromise = downloadTool.invoke({ input: { project: 'CopilotApp', buildBeforeDownload: true } });
+        for (let i = 0; i < 40 && events.filter((value) => value === 'task').length === beforeDlTasks; i++) {
+            await new Promise((resolve) => setTimeout(resolve, 10));
+        }
+        fs.writeFileSync(logPath, '0 Error(s), 0 Warning(s).\n');
+        finishTask(latestTask, 0);
+        const afterBuildTasks = events.filter((value) => value === 'task').length;
+        for (let i = 0; i < 40 && events.filter((value) => value === 'task').length === afterBuildTasks; i++) {
+            await new Promise((resolve) => setTimeout(resolve, 10));
+        }
+        fs.writeFileSync(logPath, 'Erase Done.\nProgramming Done.\nVerify OK.\n');
+        finishTask(latestTask, 0);
+        const dlPayload = JSON.parse((await dlPromise).content[0].value);
+        assert.strictEqual(dlPayload.success, true);
+        assert.strictEqual(dlPayload.buildSucceeded, true);
+        assert.strictEqual(dlPayload.stages.verifyOk, true);
+
+        const logTool = registeredLanguageTools.get('keil_get_build_log');
+        const logPayload = JSON.parse((await logTool.invoke({ input: { project: 'CopilotApp' } })).content[0].value);
+        assert.strictEqual(logPayload.exists, true);
+        assert.ok(logPayload.log.includes('Verify OK.'));
+    } finally {
+        toolsModule.queryWindowsUsbDevices = enumerate;
+        mdkExePath = previousUv4;
+        if (opened) { await commands.get('project.close')(opened); }
+    }
+}
+
+async function testWorkspaceLauncher(workspaceRoot) {
+    const launcherDir = path.join(workspaceRoot, 'LauncherBoard');
+    const launcherProjectA = path.join(launcherDir, 'AppA.uvprojx');
+    const launcherProjectB = path.join(launcherDir, 'AppB.uvprojx');
+    const launcherFileA = path.join(launcherDir, 'AppA.keilvscode');
+    const launcherFileB = path.join(launcherDir, 'AppB.keilvscode');
+    const xml = '<Project><Targets><Target><TargetName>Target 1</TargetName>' +
+        '<TargetOption><TargetArmAds><Cads/></TargetArmAds></TargetOption></Target></Targets></Project>';
+    fs.mkdirSync(launcherDir, { recursive: true });
+    fs.writeFileSync(launcherProjectA, xml);
+    fs.writeFileSync(launcherProjectB, xml);
+
+    const previousFolders = vscode.workspace.workspaceFolders;
+    const previousGetFolder = vscode.workspace.getWorkspaceFolder;
+    const previousFindFiles = vscode.workspace.findFiles;
+    const freshSubscriptions = [];
+    const openedProviders = [provider];
+    try {
+        for (const existing of provider.getChildren()) { await commands.get('project.close')(existing); }
+        // 1. Auto-creation disabled skips automatic launcher generation; manual command still creates it.
+        autoCreateLauncherEnabled = false;
+        vscode.workspace.workspaceFolders = [{ name: 'LauncherBoard', uri: vscode.Uri.file(launcherDir) }];
+        vscode.workspace.getWorkspaceFolder = (uri) => uri.fsPath.startsWith(launcherDir + path.sep) ||
+            uri.fsPath === launcherDir ? vscode.workspace.workspaceFolders[0] : undefined;
+        vscode.workspace.findFiles = async () => [vscode.Uri.file(launcherProjectA), vscode.Uri.file(launcherProjectB)];
+
+        dialogSelection = vscode.Uri.file(launcherProjectA);
+        await commands.get('explorer.open')();
+        assert.ok(!fs.existsSync(launcherFileA), 'disabled AutoCreateLauncher should not create .keilvscode automatically');
+
+        const loadedA = provider.getChildren().find((item) => item.uvprjFile.path === launcherProjectA);
+        assert.ok(loadedA, 'AppA should be loaded in the project tree');
+        await commands.get('project.createLauncher')(loadedA);
+        assert.ok(fs.existsSync(launcherFileA), 'manual createLauncher command should create .keilvscode');
+        assert.deepStrictEqual(JSON.parse(fs.readFileSync(launcherFileA, 'utf8')), {
+            version: 1,
+            folder: '.',
+            project: 'AppA.uvprojx'
+        });
+
+        // 2. Auto-creation enabled generates sibling .keilvscode on load.
+        autoCreateLauncherEnabled = true;
+        dialogSelection = vscode.Uri.file(launcherProjectB);
+        await commands.get('explorer.open')();
+        assert.ok(fs.existsSync(launcherFileB), 'enabled AutoCreateLauncher should create .keilvscode on open');
+        assert.deepStrictEqual(JSON.parse(fs.readFileSync(launcherFileB, 'utf8')), {
+            version: 1,
+            folder: '.',
+            project: 'AppB.uvprojx'
+        });
+
+        // 3. Clicking .keilvscode inside the already-open workspace loads/focuses its project without reloading window.
+        await commands.get('project.close')(loadedA);
+        await commands.get('project.close')(provider.getChildren().find((item) => item.uvprjFile.path === launcherProjectB));
+        const openCallsBeforeInWorkspace = openFolderCalls.length;
+        const closedBeforeInWorkspace = closedActiveEditorCount;
+        await fireActiveEditorChanged(launcherFileB);
+        for (let i = 0; i < 100 && !provider.getChildren().some((item) => item.uvprjFile.path === launcherProjectB); i++) {
+            await new Promise((resolve) => setTimeout(resolve, 10));
+        }
+        assert.strictEqual(openFolderCalls.length, openCallsBeforeInWorkspace,
+            'opening .keilvscode inside its own workspace must not reload the window');
+        assert.strictEqual(closedActiveEditorCount, closedBeforeInWorkspace);
+        assert.ok(provider.getChildren().some((item) => item.uvprjFile.path === launcherProjectB),
+            'opening .keilvscode inside current workspace should open its Keil project');
+        await commands.get('project.close')(provider.getChildren().find((item) => item.uvprjFile.path === launcherProjectB));
+
+        // 4. Double-clicking external .keilvscode when another workspace is open opens a new window.
+        const otherDir = path.join(workspaceRoot, 'OtherWorkspace');
+        fs.mkdirSync(otherDir, { recursive: true });
+        vscode.workspace.workspaceFolders = [{ name: 'OtherWorkspace', uri: vscode.Uri.file(otherDir) }];
+        vscode.workspace.getWorkspaceFolder = () => undefined;
+        await fireActiveEditorChanged(launcherFileA);
+        for (let i = 0; i < 100 && openFolderCalls.length === openCallsBeforeInWorkspace; i++) {
+            await new Promise((resolve) => setTimeout(resolve, 10));
+        }
+        assert.strictEqual(closedActiveEditorCount, closedBeforeInWorkspace + 1);
+        assert.strictEqual(openFolderCalls[openFolderCalls.length - 1].uri.fsPath, path.resolve(launcherDir));
+        assert.strictEqual(openFolderCalls[openFolderCalls.length - 1].newWindow, true);
+        assert.strictEqual(globalState.get('KeilAssistant.PendingLauncherProject').projectPath, path.resolve(launcherProjectA));
+
+        // 5. Double-clicking .keilvscode when no workspace is open reuses the current window.
+        const openCallsBeforeEmptyWindow = openFolderCalls.length;
+        vscode.workspace.workspaceFolders = [];
+        await fireActiveEditorChanged(launcherFileB);
+        for (let i = 0; i < 100 && openFolderCalls.length === openCallsBeforeEmptyWindow; i++) {
+            await new Promise((resolve) => setTimeout(resolve, 10));
+        }
+        assert.strictEqual(closedActiveEditorCount, closedBeforeInWorkspace + 2);
+        assert.strictEqual(openFolderCalls[openFolderCalls.length - 1].uri.fsPath, path.resolve(launcherDir));
+        assert.strictEqual(openFolderCalls[openFolderCalls.length - 1].newWindow, false);
+
+        // 6. Newly opened window reads PendingLauncherProject and loads AppB without prompting across AppA & AppB.
+        const quickPicksBeforeRestore = events.filter((value) => value === 'quickPick').length;
+        state.clear();
+        statusItems.length = 0;
+        const freshExtension = require(path.join(extensionRoot, 'dist', 'src', 'extension'));
+        vscode.window.activeTextEditor = undefined;
+        vscode.workspace.workspaceFolders = [{ name: 'LauncherBoard', uri: vscode.Uri.file(launcherDir) }];
+        vscode.workspace.getWorkspaceFolder = (uri) => uri.fsPath.startsWith(launcherDir + path.sep) ||
+            uri.fsPath === launcherDir ? vscode.workspace.workspaceFolders[0] : undefined;
+        freshExtension.activate({
+            extensionPath: extensionRoot,
+            subscriptions: freshSubscriptions,
+            workspaceState: {
+                get: (key, fallback) => state.has(key) ? state.get(key) : fallback,
+                update: async (key, value) => { state.set(key, value); }
+            },
+            globalState: {
+                get: (key, fallback) => globalState.has(key) ? globalState.get(key) : fallback,
+                update: async (key, value) => {
+                    if (value === undefined) { globalState.delete(key); }
+                    else { globalState.set(key, value); }
+                }
+            }
+        });
+        openedProviders.push(provider);
+        for (let i = 0; i < 100 && !provider.getChildren().some((item) => item.uvprjFile.path === launcherProjectB); i++) {
+            await new Promise((resolve) => setTimeout(resolve, 10));
+        }
+        assert.ok(provider.getChildren().some((item) => item.uvprjFile.path === launcherProjectB),
+            'pending launcher project should open automatically in the reopened workspace');
+        assert.strictEqual(events.filter((value) => value === 'quickPick').length, quickPicksBeforeRestore,
+            'pending launcher should select its target project without showing QuickPick');
+        assert.strictEqual(globalState.get('KeilAssistant.PendingLauncherProject'), undefined);
+    } finally {
+        for (const p of openedProviders) {
+            for (const project of p?.getChildren() || []) { project.close(); }
+        }
+        for (const sub of freshSubscriptions) { sub?.dispose?.(); }
+        autoCreateLauncherEnabled = true;
+        vscode.window.activeTextEditor = undefined;
+        vscode.workspace.workspaceFolders = previousFolders;
+        vscode.workspace.getWorkspaceFolder = previousGetFolder;
+        vscode.workspace.findFiles = previousFindFiles;
+    }
 }
 
 async function testProjectOwnershipAndRestore() {
@@ -700,6 +987,13 @@ async function main() {
         const svgIcon = icon?.light && fs.existsSync(path.join(extensionRoot, icon.light));
         assert.ok(builtInIcon || svgIcon, `${command} needs a visible icon`);
     }
+    assert.ok(manifest.contributes.menus['view/item/context'].some((entry) =>
+        entry.command === 'project.createLauncher' && entry.when === 'viewItem == Project'),
+    'launcher generation should be available from a Keil project');
+    const launcherLanguage = manifest.contributes.languages.find((lang) => lang.id === 'keil-vscode-launcher');
+    assert.ok(launcherLanguage && launcherLanguage.extensions.includes('.keilvscode'));
+    assert.ok(fs.existsSync(path.join(extensionRoot, launcherLanguage.icon.light)));
+    assert.ok(fs.existsSync(path.join(extensionRoot, 'res', 'icons', 'keil-launcher.ico')));
     const extension = require(path.join(extensionRoot, 'dist', 'src', 'extension'));
     const context = {
         extensionPath: extensionRoot,
@@ -707,6 +1001,13 @@ async function main() {
         workspaceState: {
             get: (key, fallback) => state.has(key) ? state.get(key) : fallback,
             update: async (key, value) => { state.set(key, value); }
+        },
+        globalState: {
+            get: (key, fallback) => globalState.has(key) ? globalState.get(key) : fallback,
+            update: async (key, value) => {
+                if (value === undefined) { globalState.delete(key); }
+                else { globalState.set(key, value); }
+            }
         }
     };
     extension.activate(context);
@@ -733,6 +1034,13 @@ async function main() {
     assert.strictEqual(projects[0].toAbsolutePath(uncPath), path.normalize(uncPath),
         'UNC include paths must remain absolute');
     assert.ok(!events.some((value) => value === 'command:vscode.openFolder'), 'workspace should stay open');
+    const generatedLauncherPath = path.join(projectDir, 'Project.keilvscode');
+    assert.ok(fs.existsSync(generatedLauncherPath), 'auto-created .keilvscode launcher should sit beside Project.uvprojx');
+    assert.deepStrictEqual(JSON.parse(fs.readFileSync(generatedLauncherPath, 'utf8')), {
+        version: 1,
+        folder: '../../..',
+        project: 'Project.uvprojx'
+    });
     assert.deepStrictEqual(state.get('KeilAssistant.SelectedProjects'), [projectPath]);
 
     const cppPath = path.join(testRoot, '.vscode', 'c_cpp_properties.json');
@@ -1634,6 +1942,8 @@ async function main() {
     await testMultiRootProjectSettings(workspaceRoot);
     await testArmCompilerCpu(workspaceRoot);
     await testDownloadToolControls(workspaceRoot);
+    await testLanguageModelTools(workspaceRoot);
+    await testWorkspaceLauncher(workspaceRoot);
     console.log('Smoke test passed: project ownership and restore, directory imports, target isolation, CPU macros, shortcuts, compile/download and project editing.');
     childProcess.spawn = originalSpawn; // The editor suite opens real Windows file handles in a helper process.
     await require('./test_project_edit').run(extensionRoot);

@@ -80,6 +80,7 @@ manifest = f'''<?xml version="1.0" encoding="utf-8"?>
 
 known_content_types = {
     "exe": "application/octet-stream",
+    "ico": "image/x-icon",
     "js": "application/javascript",
     "json": "application/json",
     "map": "application/json",
