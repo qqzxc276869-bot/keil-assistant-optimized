@@ -2,7 +2,7 @@
     "name": "keil-assistant-optimized-276869",
     "displayName": "Keil Assistant (优化版) · Goal",
     "description": "在 VS Code 中管理、编译和下载 Keil 工程。Windows 下插入 ST-Link、J-Link、CMSIS-DAP 等下载器即可自动切换驱动，也可按 Target 手动固定驱动。",
-    "version": "1.7.37",
+    "version": "1.7.38",
     "publisher": "qqzxc276869-bot",
     "author": {
         "name": "Goal",
@@ -96,6 +96,12 @@
                         "type": "boolean",
                         "scope": "resource",
                         "markdownDescription": "自动将 VS Code 中新建并首次保存、或从 Windows 文件资源管理器单独或随目录拖入的 `.c` 文件加入 Keil 分组。头文件用于补充搜索路径。归属不明确时，选择一次后会记住。",
+                        "default": true
+                    },
+                    "KeilAssistant.Project.AutoSelectCppConfiguration": {
+                        "type": "boolean",
+                        "scope": "resource",
+                        "markdownDescription": "加载或切换活动 Keil 工程和 Target 时，自动选择对应的 Microsoft C/C++ IntelliSense 配置。关闭后仍生成配置，可手动选择。",
                         "default": true
                     },
                     "KeilAssistant.Project.AutoCreateLauncher": {

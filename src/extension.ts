@@ -16,6 +16,7 @@ import { addFilesWithIncludePaths, addIncludeDirectoryToKeilProject, createGroup
 import { detectDriver, probeModeKey, useAutoProbe, queryWindowsUsbDevices, driverKey, generateKeilDefaultOptions, getInstalledDebugDrivers, debugDriverLabel, getProbeConnection, WindowsUsbDevice } from './KeilDownloadTools';
 import { KeilDownloadStatus } from './KeilDownloadStatus';
 import { CppConfiguration, updateCppConfigurationsFile } from './CppConfigWriter';
+import { CppConfigurationSync } from './CppConfigurationSync';
 import { parseKeilBuildDiagnostics } from './KeilBuildDiagnostics';
 import { findHeaderCandidates, HeaderSearchResult, headerSearchRoots,
     missingHeadersFromBuildLog } from './HeaderPathResolver';
@@ -458,6 +459,7 @@ class KeilProject implements IView, KeilProjectInfo {
     uVsionFileInfo: uVisonInfo;
 
     private activeTargetName: string | undefined;
+    cppConfigReady = false;
     private reloadTimer: NodeJS.Timeout | undefined;
     private watcherRestartTimer: NodeJS.Timeout | undefined;
     private watcherRestartAttempts = 0;
@@ -666,7 +668,9 @@ class KeilProject implements IView, KeilProjectInfo {
         const configPath = node_path.join(configDir, '.vscode', 'c_cpp_properties.json');
         try {
             updateCppConfigurationsFile(configPath, targets.map((target) => target.getCppConfiguration()));
+            this.cppConfigReady = true;
         } catch (error) {
+            this.cppConfigReady = false;
             this.logger.log(error);
             if (!KeilProject.warnedCppConfigs.has(configPath)) {
                 KeilProject.warnedCppConfigs.add(configPath);
@@ -798,7 +802,7 @@ abstract class Target implements IView {
 
     protected _event: event.EventEmitter;
     readonly project: KeilProjectInfo;
-    protected cppConfigName: string;
+    readonly cppConfigName: string;
     protected targetDOM: any;
     protected uvInfo: uVisonInfo;
     protected fGroups: FileGroup[];
@@ -1924,6 +1928,8 @@ class ProjectExplorer implements vscode.TreeDataProvider<IView> {
 
     private prjList: Map<string, KeilProject>;
     private currentActiveProject: KeilProject | undefined;
+    private readonly cppSync = new CppConfigurationSync();
+    private lastCppTarget?: Target;
     private readonly onDownloadToolChanged?: () => void;
 
     constructor(context: vscode.ExtensionContext, onDownloadToolChanged?: () => void) {
@@ -1932,6 +1938,13 @@ class ProjectExplorer implements vscode.TreeDataProvider<IView> {
         this.prjList = new Map();
         this.viewEvent = new vscode.EventEmitter();
         this.onDidChangeTreeData = this.viewEvent.event;
+        context.subscriptions.push(this.cppSync,
+            vscode.window.onDidChangeActiveTextEditor(() => this.cppSync.editorChanged()),
+            vscode.workspace.onDidChangeConfiguration((event) => {
+                if (event.affectsConfiguration('KeilAssistant.Project.AutoSelectCppConfiguration')) {
+                    this.syncCppConfiguration(true);
+                }
+            }));
         context.subscriptions.push(vscode.window.registerTreeDataProvider('project', this));
         context.subscriptions.push(vscode.commands.registerCommand(this.ItemClickCommand, (item) => this.onItemClick(item)));
     }
@@ -2829,7 +2842,7 @@ class ProjectExplorer implements vscode.TreeDataProvider<IView> {
             this.currentActiveProject = project;
             project.active();
         }
-        this.updateView();
+        this.updateView(true);
     }
 
     async selectActiveTarget() {
@@ -3709,7 +3722,22 @@ class ProjectExplorer implements vscode.TreeDataProvider<IView> {
         };
     }
 
-    updateView() {
+    private syncCppConfiguration(force: boolean) {
+        const project = this.currentActiveProject;
+        const target = project?.cppConfigReady ? project.getActiveTarget() : undefined;
+        // Reload replaces Target objects. Source tree refreshes reuse them.
+        if (!force && this.lastCppTarget === target) { return; }
+        this.lastCppTarget = target;
+        if (!project || !target) { this.cppSync.request(); return; }
+        const uri = vscode.Uri.file(project.uvprjFile.path);
+        const enabled = vscode.workspace.getConfiguration('KeilAssistant', uri)
+            .get<boolean>('Project.AutoSelectCppConfiguration', true);
+        this.cppSync.request(enabled
+            ? { project: uri, name: target.cppConfigName, logger: project.logger } : undefined);
+    }
+
+    updateView(forceCppSelection = false) {
+        this.syncCppConfiguration(forceCppSelection);
         this.viewEvent.fire(undefined);
     }
 

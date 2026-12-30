@@ -120,7 +120,7 @@ Keil Assistant 在 VS Code 中显示 Keil C51/ARM 工程，并通过 Keil uVisio
 
   ![open_file](./res/preview/open_file.png)
 
-- **切换目标**：点击项目的切换按钮选择 Keil Target。C/C++ 扩展的配置也可按目标选择。
+- **切换目标**：点击项目的切换按钮选择 Keil Target，Microsoft C/C++ 的活动配置会随之切换。
 
   ![active_target](./res/preview/active_target.png)
 
@@ -129,6 +129,8 @@ Keil Assistant 在 VS Code 中显示 Keil C51/ARM 工程，并通过 Keil uVisio
   ![show_referance](./res/preview/ref_show.png)
 
 ## VS Code 红色波浪线与 Keil 编译
+
+从 1.7.38 起，加载、重新加载或切换活动工程和 Target 时，插件默认选中对应的 IntelliSense 配置。在多根工作区中，请先打开该工程所在工作区文件夹内的 C/C++ 源码。若想自己选配置，可关闭 `KeilAssistant.Project.AutoSelectCppConfiguration`，再运行 `C/C++: 选择配置...`。
 
 插件在工程所属工作区的 `.vscode/c_cpp_properties.json` 中生成 C/C++ 配置，供编辑器识别 Keil 工程的头文件路径和宏。更新时会保留 JSONC 注释、其他配置和现有格式。红色波浪线是 IntelliSense 诊断，不等于 Keil 编译失败。遇到分歧时，先看 Keil 构建输出；若 Keil 编译成功，再检查所选 C/C++ 配置、芯片宏及头文件路径。
 

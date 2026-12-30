@@ -30,6 +30,11 @@ const state = new Map();
 const globalState = new Map();
 const events = [];
 const contextKeys = new Map();
+const cppSelections = [];
+const configurationListeners = new Set();
+let activeCppName = 'Win32';
+let ignoreNextCppSelection = true;
+let autoSelectCpp = true;
 const openFolderCalls = [];
 let closedActiveEditorCount = 0;
 let mdkExePath = process.execPath;
@@ -74,6 +79,7 @@ const finishTask = (task = latestTask, exitCode = 0) => {
 };
 const folder = { name: 'outer', uri: { fsPath: testRoot } };
 const vscode = {
+    extensions: { getExtension: id => id === 'ms-vscode.cpptools' ? { isActive: true } : undefined },
     Uri: { file: (filePath) => ({ scheme: 'file', fsPath: filePath }) },
     Range: class {
         constructor(line, character) { this.start = { line, character }; }
@@ -100,8 +106,16 @@ const vscode = {
         fire(value) { for (const listener of this.listeners) { listener(value); } }
     },
     commands: {
+        getCommands: async () => ['C_Cpp.ConfigurationSelect', 'cpptools.activeConfigName'],
         registerCommand: (name, callback) => { commands.set(name, callback); return { dispose() {} }; },
         executeCommand: (name, key, value) => {
+            if (name === 'cpptools.activeConfigName') { return activeCppName; }
+            if (name === 'C_Cpp.ConfigurationSelect') {
+                cppSelections.push(key);
+                if (!ignoreNextCppSelection) { activeCppName = key; }
+                ignoreNextCppSelection = false;
+                return;
+            }
             events.push('command:' + name);
             if (name === 'setContext') { contextKeys.set(key, value); }
             if (name === 'vscode.openFolder') { openFolderCalls.push({ uri: key, newWindow: !!value }); }
@@ -109,6 +123,10 @@ const vscode = {
         }
     },
     workspace: {
+        onDidChangeConfiguration: listener => {
+            configurationListeners.add(listener);
+            return { dispose: () => configurationListeners.delete(listener) };
+        },
         workspaceFolders: [folder],
         getWorkspaceFolder: (uri) => uri.fsPath.startsWith(testRoot + path.sep) ? folder : undefined,
         findFiles: async () => [{ fsPath: projectPath }],
@@ -117,6 +135,7 @@ const vscode = {
             if (name === 'Project.ExcludeList' || name === 'Project.FileLocationList') { return []; }
             if (name === 'Project.AutoAddNewFiles') { return autoAddEnabled; }
             if (name === 'Project.AutoCreateLauncher') { return autoCreateLauncherEnabled; }
+            if (name === 'Project.AutoSelectCppConfiguration') { return autoSelectCpp; }
             return undefined;
         } }),
         onDidCreateFiles: (listener) => {
@@ -781,6 +800,13 @@ async function testEmptyTargetAndFolderRename(workspaceRoot) {
     } finally { await commands.get('project.close')(project); }
 }
 
+async function waitForCpp(name) {
+    for (let i = 0; i < 100 && activeCppName !== name; i++) {
+        await new Promise(resolve => setTimeout(resolve, 20));
+    }
+    assert.strictEqual(activeCppName, name, 'C/C++ selection must follow the active Keil target');
+}
+
 async function testMultiRootProjectSettings(workspaceRoot) {
     const root = path.join(workspaceRoot, 'MultiRoot');
     const a = path.join(root, 'A');
@@ -811,11 +837,32 @@ async function testMultiRootProjectSettings(workspaceRoot) {
         };
     };
     state.clear();
+    const previousEditor = vscode.window.activeTextEditor;
+    const focus = async root => {
+        const editor = { document: { languageId: 'c', uri: vscode.Uri.file(path.join(root, 'main.c')),
+            fileName: path.join(root, 'main.c') } };
+        vscode.window.activeTextEditor = editor;
+        await Promise.all(Array.from(activeEditorChangeListeners, listener => listener(editor)));
+    };
     try {
+        await focus(a);
         await provider.loadWorkspace(true);
         assert.deepStrictEqual(provider.getChildren().map((project) => project.uvprjFile.path),
             [workspaceProject, folderProject], 'folder settings must exclude and resolve projects in the correct VS Code root');
+        const [first, second] = provider.getChildren();
+        const firstName = first.getActiveTarget().cppConfigName;
+        const secondName = second.getActiveTarget().cppConfigName;
+        await waitForCpp(firstName);
+        await commands.get('project.active')(second);
+        await new Promise(resolve => setTimeout(resolve, 250));
+        assert.strictEqual(activeCppName, firstName, 'must not select in a different root');
+        await focus(b);
+        await waitForCpp(secondName);
+        await commands.get('project.close')(second);
+        await focus(a);
+        await waitForCpp(firstName);
     } finally {
+        vscode.window.activeTextEditor = previousEditor;
         for (const project of provider.getChildren()) { await commands.get('project.close')(project); }
         Object.assign(vscode.workspace, previous);
         state.clear();
@@ -855,7 +902,18 @@ async function testArmCompilerCpu(root) {
         assert.ok(defines('Override').includes('__ARM_ARCH_6M__=1'));
         assert.ok(defines('F103 Copy').includes('__ARM_ARCH_7M__=1'));
         assert.deepStrictEqual(requests, ['-mcpu=cortex-m3', '-mcpu=cortex-m0']);
+        const cpuProject = provider.getChildren().find(project => project.uvprjFile.path === projectPath);
+        await waitForCpp('Cpu.uvprojx: F103');
+        const before = cppSelections.length;
+        for (const name of ['Override', 'F103', 'F103 Copy']) {
+            quickPickSelection = choice => choice === name;
+            await commands.get('project.switch')(cpuProject);
+        }
+        await waitForCpp('Cpu.uvprojx: F103 Copy');
+        assert.deepStrictEqual(cppSelections.slice(before), ['Cpu.uvprojx: F103 Copy'],
+            'rapid target changes must only select the final target');
     } finally {
+        quickPickSelection = undefined;
         childProcess.execFile = originalExecFile;
         mdkExePath = process.execPath;
     }
@@ -1047,6 +1105,22 @@ async function main() {
     assert.ok(fs.existsSync(cppPath), 'IntelliSense config should be at workspace root');
     const cpp = JSON.parse(fs.readFileSync(cppPath, 'utf8'));
     assert.ok(cpp.configurations[0].defines.includes('STM32F103xE'));
+    await waitForCpp(cpp.configurations[0].name);
+    assert.deepStrictEqual(cppSelections, [activeCppName, activeCppName],
+        'retry when cpptools ignores the new configuration before its file watcher runs');
+    const changeSync = enabled => {
+        autoSelectCpp = enabled;
+        for (const listener of configurationListeners) {
+            listener({ affectsConfiguration: key => key === 'KeilAssistant.Project.AutoSelectCppConfiguration' });
+        }
+    };
+    activeCppName = 'Win32';
+    changeSync(false);
+    await commands.get('project.active')(projects[0]);
+    await new Promise(resolve => setTimeout(resolve, 250));
+    assert.strictEqual(activeCppName, 'Win32', 'manual selection is respected when auto selection is off');
+    changeSync(true);
+    await waitForCpp(cpp.configurations[0].name);
 
     const referenceTarget = projects[0].getTargets()[0];
     const referenceSource = referenceTarget.getFileGroups()[0].sources[0];
@@ -1796,6 +1870,7 @@ async function main() {
         choice.target?.targetName === 'Target 1';
     await commands.get('project.selectActiveTarget')();
     assert.ok(statusItems[0].tooltip.includes(secondPath), 'the selected project should update the status bar');
+    await waitForCpp('Second.uvprojx: Target 1');
     quickPickSelection = undefined;
     const multiProjectAutoPath = path.join(sourceDir, 'auto_with_two_projects.c');
     const quickPicksBeforeMultiProject = events.filter((value) => value === 'quickPick').length;

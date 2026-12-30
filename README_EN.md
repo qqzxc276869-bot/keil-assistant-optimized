@@ -112,7 +112,7 @@ Keil Assistant displays Keil C51/ARM projects in VS Code and uses Keil uVision t
 
   ![open_file](./res/preview/open_file.png)
 
-- **Switch targets**: Use the switch button on a project to select a Keil target. You can select the corresponding C/C++ configuration too.
+- **Switch targets**: Use the switch button on a project to select a Keil target. Microsoft C/C++ follows the selected target automatically.
 
   ![active_target](./res/preview/active_target.png)
 
@@ -121,6 +121,8 @@ Keil Assistant displays Keil C51/ARM projects in VS Code and uses Keil uVision t
   ![show_referance](./res/preview/ref_show.png)
 
 ## VS Code diagnostics and Keil builds
+
+Starting with 1.7.38, loading, reloading or switching the active project or target selects its IntelliSense configuration by default. In a multi-root workspace, open a C/C++ file in the matching workspace folder to apply the selection. To select configurations manually, turn off `KeilAssistant.Project.AutoSelectCppConfiguration` and run `C/C++: Select a Configuration...`.
 
 The extension generates `.vscode/c_cpp_properties.json` in the workspace containing the project so the editor can read its include paths and defines. Updates preserve JSONC comments, other configurations, and existing formatting. Red squiggles come from IntelliSense and do not by themselves mean the Keil build failed. Check the Keil build output first; if it succeeds, inspect the selected C/C++ configuration, device defines, and include paths.
 

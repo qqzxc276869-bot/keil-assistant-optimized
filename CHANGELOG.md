@@ -2,6 +2,11 @@
 
 记录 Keil Assistant 各版本的重要变化。
 
+## [v1.7.38] C/C++ 配置跟随 Keil 编译目标
+
+- 加载、重新加载或切换活动工程和 Target 时，自动选择对应的 Microsoft C/C++ 配置，减少因误用 Win32 或旧目标配置导致的类型未定义和头文件报错。
+- 多根工作区会等到打开对应文件夹的 C/C++ 源码后再切换。需要手动管理配置时，可关闭 `KeilAssistant.Project.AutoSelectCppConfiguration`。
+
 ## [v1.7.37] 支持 VS Code Copilot 编译、下载与查看工程信息
 
 - 注册 VS Code Language Model Tools（`keil_get_project_info`、`keil_build`、`keil_download`、`keil_get_build_log`、`keil_select_target`），支持在 GitHub Copilot Chat / Agent 模式中直接查看 Keil 工程结构、芯片型号与宏定义、触发编译并返回结构化报错、读取构建日志、切换目标及下载固件。
